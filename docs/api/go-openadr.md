@@ -194,6 +194,8 @@ func (d Duration) TimeDuration() (time.Duration, bool)
 
 TimeDuration converts to a time.Duration, taking a day as 24 hours. It reports false when the duration has years or months, whose length is not fixed, has seconds that are not a number, or does not fit in a time.Duration.
 
+The total is exact: weeks, days, hours and minutes are counted in whole nanoseconds, and seconds are their value as a float64, rounded to the nearest nanosecond. A part that does not fit in a time.Duration on its own is reported as not fitting, even when other parts would bring the total back within range.
+
 ### type Error
 
 ```go

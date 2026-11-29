@@ -37,19 +37,30 @@ func TestTimeDurationRange(t *testing.T) {
 		// A negative component counts down, as it always did.
 		{"minus five hours", Duration{Hours: -5}, -5 * time.Hour, true},
 		{"negative and minus five hours", Duration{Negative: true, Hours: -5}, 5 * time.Hour, true},
-		// Around the limit of a time.Duration: the largest float64 below
-		// 2^63 nanoseconds fits, 2^63 does not, and -2^63 does only as a
-		// negative total.
-		{"just under the largest", Duration{Seconds: 9223372036.854774784}, time.Duration(math.MaxInt64 - 1023), true},
+		// Around the limit of a time.Duration. Seconds count as the exact
+		// value of their float64: the largest below 2^63 nanoseconds,
+		// 9223372036.85477447509765625, fits, the next one does not, and
+		// -2^63 fits only as a negative total.
+		{"just under the largest", Duration{Seconds: 9223372036.854774784}, time.Duration(math.MaxInt64 - 1332), true},
 		{"the largest and one", Duration{Seconds: over}, 0, false},
-		{"negative, just under the largest", Duration{Negative: true, Seconds: 9223372036.854774784}, -time.Duration(math.MaxInt64 - 1023), true},
+		{"negative, just under the largest", Duration{Negative: true, Seconds: 9223372036.854774784}, -time.Duration(math.MaxInt64 - 1332), true},
 		{"negative, the largest and one", Duration{Negative: true, Seconds: over}, 0, false},
-		{"minus the largest and one", Duration{Seconds: -over}, time.Duration(math.MinInt64), true},
-		{"negative, minus the largest and one", Duration{Negative: true, Seconds: -over}, 0, false},
+		{"minus the largest and one in seconds", Duration{Seconds: -over}, 0, false},
+		{"the largest", Duration{Hours: 2562047, Minutes: 47, Seconds: 16.854775807}, time.Duration(math.MaxInt64), true},
+		{"the largest and one in hours", Duration{Hours: 2562047, Minutes: 47, Seconds: 16.854775808}, 0, false},
+		{"minus the largest and one", Duration{Hours: -2562047, Minutes: -47, Seconds: -16.854775808}, time.Duration(math.MinInt64), true},
+		{"negative, minus the largest and one", Duration{Negative: true, Hours: -2562047, Minutes: -47, Seconds: -16.854775808}, 0, false},
 		{"just past minus the largest and one", Duration{Seconds: -over * (1 + 1e-15)}, 0, false},
 		// The 32-bit boundary of an int is nothing special here.
 		{"2^31 seconds", Duration{Seconds: 1 << 31}, (1 << 31) * time.Second, true},
 		{"2^31 hours", Duration{Hours: 1 << 31}, 0, false},
+		// Exact past 2^53 nanoseconds, where a float64 no longer counts
+		// each one: P70000DT1S was 512 ns short (Nightly fuzzing).
+		{"70000 days and a second", Duration{Days: 70000, Seconds: 1}, 70000*24*time.Hour + time.Second, true},
+		{"negative, 10000 weeks and a nanosecond", Duration{Negative: true, Weeks: 10000, Seconds: 1e-9}, -(10000*7*24*time.Hour + 1), true},
+		{"weeks that do not fit", Duration{Weeks: 1 << 40, Hours: -(1 << 40) * 168}, 0, false},
+		{"2^34 seconds", Duration{Seconds: 1 << 34}, 0, false},
+		{"minus 2^34 seconds", Duration{Seconds: -(1 << 34)}, 0, false},
 	} {
 		got, ok := tc.d.TimeDuration()
 		if ok != tc.ok || ok && got != tc.want {

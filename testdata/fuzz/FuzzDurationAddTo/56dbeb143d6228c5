@@ -1,0 +1,3 @@
+go test fuzz v1
+string("P70000DT01S")
+int64(1893455880)

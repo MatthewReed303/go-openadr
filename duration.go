@@ -155,28 +155,64 @@ func (d Duration) String() string {
 // reports false when the duration has years or months, whose length is not
 // fixed, has seconds that are not a number, or does not fit in a
 // time.Duration.
+//
+// The total is exact: weeks, days, hours and minutes are counted in whole
+// nanoseconds, and seconds are their value as a float64, rounded to the
+// nearest nanosecond. A part that does not fit in a time.Duration on its own
+// is reported as not fitting, even when other parts would bring the total
+// back within range.
 func (d Duration) TimeDuration() (time.Duration, bool) {
-	if d.Years != 0 || d.Months != 0 {
+	if d.Years != 0 || d.Months != 0 || math.IsNaN(d.Seconds) {
 		return 0, false
 	}
-	total := (float64(d.Weeks)*7+float64(d.Days))*float64(24*time.Hour) +
-		float64(d.Hours)*float64(time.Hour) +
-		float64(d.Minutes)*float64(time.Minute) +
-		d.Seconds*float64(time.Second)
-	// Every float64 in [-2^63, 2^63) is an int64 once rounded; outside, and
-	// for NaN, the conversion has no defined result.
-	const limit = float64(1 << 63)
-	switch {
-	case math.IsNaN(total), total >= limit, total < -limit:
+	// Seconds of 2^34 or more are past 2^63 nanoseconds, the range of a
+	// time.Duration; Inf included. Below, the whole seconds are an int64.
+	const maxSeconds = float64(1 << 34)
+	if d.Seconds >= maxSeconds || d.Seconds <= -maxSeconds {
 		return 0, false
-	case d.Negative && total == -limit:
-		// Negated, it is 2^63.
-		return 0, false
+	}
+	whole := math.Trunc(d.Seconds)
+	// The fraction is exact, and less than a second either way.
+	frac := int64(math.Round((d.Seconds - whole) * float64(time.Second)))
+
+	var total int64
+	for _, part := range [...]struct{ n, unit int64 }{
+		{d.Weeks, int64(7 * 24 * time.Hour)},
+		{d.Days, int64(24 * time.Hour)},
+		{d.Hours, int64(time.Hour)},
+		{d.Minutes, int64(time.Minute)},
+		{int64(whole), int64(time.Second)},
+		{frac, 1},
+	} {
+		p, ok := mulChecked(part.n, part.unit)
+		if !ok {
+			return 0, false
+		}
+		if total, ok = addChecked(total, p); !ok {
+			return 0, false
+		}
 	}
 	if d.Negative {
+		if total == math.MinInt64 {
+			// Negated, it is 2^63.
+			return 0, false
+		}
 		total = -total
 	}
-	return time.Duration(math.Round(total)), true
+	return time.Duration(total), true
+}
+
+// addChecked returns a+b and whether it did not overflow.
+func addChecked(a, b int64) (int64, bool) {
+	s := a + b
+	return s, (s > a) == (b > 0)
+}
+
+// mulChecked returns a*b and whether it did not overflow; b is a unit,
+// greater than zero, so a*b/b is a unless a*b overflowed.
+func mulChecked(a, b int64) (int64, bool) {
+	p := a * b
+	return p, p/b == a
 }
 
 // problem says why d has no ISO 8601 form that reads back as d, "" when it

@@ -104,8 +104,14 @@ that are not a finite number, a negative component (a negative duration
 sets `Negative` instead), or more weeks and days together than one number of
 days holds. `Validate` refuses one in an object, the encoders refuse to
 write one, and `TimeDuration` reports false for one whose total is not a
-number or does not fit a `time.Duration`. What is written is read back as
-the same duration.
+number or does not fit a `time.Duration`, or has a part that does not fit
+one on its own. What is written is read back as the same duration.
+
+`TimeDuration` is exact to the nanosecond: weeks, days, hours and minutes
+are counted in whole nanoseconds and seconds are the value of their
+`float64`, rounded to the nearest nanosecond, so `P70000DT1S` is 70000 days
+and one second, and `AddTo` of a duration that fits moves a time by just
+`TimeDuration`.
 
 ### Report descriptors
 

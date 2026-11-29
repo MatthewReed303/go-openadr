@@ -1,5 +1,24 @@
 # go-openadr Releases
 
+## v0.9.1
+
+**Date:** 2026-11-29
+**Previous release:** v0.9.0
+
+### Fixed
+
+- **`Duration.TimeDuration` is exact to the nanosecond.** It added the parts up as a `float64`, which counts every nanosecond only up to 2^53 (about 104 days): `P70000DT1S` came out 512 ns short of 70000 days and one second, and disagreed with `AddTo`, which applies the days on the calendar. Weeks, days, hours and minutes are now counted in whole nanoseconds and seconds are the value of their `float64` rounded to the nearest nanosecond. Near the limit of a `time.Duration` the result follows from that: `PT9223372036.854774784S` (whose `float64` is 9223372036.85477447509765625) is 9223372036854774475 ns, where it was rounded up to 9223372036854774784, and minus the next `float64` of seconds no longer rounds to -2^63 but does not fit. A `Duration` built in code with a part that does not fit a `time.Duration` on its own, brought back within range by a part of the other sign (no ISO 8601 duration has one), is reported as not fitting.
+
+### Tests
+
+- `FuzzDurationAddTo`: the six inputs the Nightly fuzz job found (`P70000DT01S` and `P70000DT001S` from around 2030-01-01) are in `testdata/fuzz/FuzzDurationAddTo`; each fails on v0.9.0's code. `TestTimeDurationRange` checks durations past 2^53 ns and the exact limits of a `time.Duration`.
+
+### CI
+
+- The Nightly fuzz job runs on Go 1.27 (`go-version: "1.27"`).
+
+---
+
 ## v0.9.0
 
 **Date:** 2026-11-16
