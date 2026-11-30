@@ -154,6 +154,34 @@ the webhook sender the queue is that of the webhook's host),
 `OnFailed` of the webhook sender, `slow` WebSockets, and a subscriber whose
 `OnDisconnected` keeps coming without an `OnConnected` between.
 
+## Security-relevant facts
+
+Who asked for what, and what became of it, is reported as a typed value, not
+as a log line, by four callbacks. Each is off unless set, costs nothing then
+(`TestServeHTTPAllocationBudgetUnset` holds a request to the allocations of
+v0.9.1), runs on a goroutine of its own while the caller waits, and cannot
+change an outcome: one that does not return normally is logged as below and
+the answer stands.
+
+| Callback | Value | Stage | Key |
+|---|---|---|---|
+| `server.Config.OnRequestDone` | `server.RequestReport`: client ID or anonymous, remote address, operation, status, `RequestOutcome` (`answered`, `not answered`, `unauthenticated`, `validator failed`, `scope`, `limited`, `forbidden`, `hidden`, `refused`, `decision ended`), the error, the duration | answered: the status was written, or the request ended without one | `ID`, from 1, per `Server` |
+| `server.Config.OnAuthorization` | `server.AuthorizationDecision`: what the Authorizer was asked (a request, or a notification with its mechanism, subscription and callback URL or topic), `DecisionOutcome` (`allowed`, `refused`, `failed`, `ended`), the status of a refusal, the error, the duration | decided: an allowed operation can still be refused when it is stored | `ID`, that of the request; a notification has that of the request that changed the object |
+| `webhook.Handler.OnNotification` | `webhook.NotificationReport`: `NotificationOutcome` (`delivered`, `failed`, `unauthorized`, `refused`, `decision ended`, `invalid`, `verified`, `other`, `not answered`), status, object type and operation, remote address, error | answered | the request |
+| `auth.IssuerConfig.OnToken` | `auth.TokenReport`: `TokenOutcome` (`issued`, `invalid client`, `invalid scope`, `invalid request`, `unsupported grant`), status, the client ID claimed (at most 256 bytes) and whether it authenticated, the scopes issued, remote address | answered | the request |
+
+No value holds a token, a secret, a body or the query of a callback URL. An
+error is the one the decision returned or the failure of the code that made
+it: for the application's log, never for a label. A client ID is the
+Validator's, or for `TokenReport` the one claimed; neither is fit to be a
+label.
+
+`(*server.Server).MetricsExtensions()` says which of `NotificationMetrics`
+and `SocketMetrics` the configured `Metrics` implements, and so which of
+their callbacks are called: a wrapper that embeds a `Metrics` implements
+neither, and its `OnNotification` and socket callbacks are silently never
+called.
+
 ## Callbacks that do not return normally
 
 Application code that the module calls and that does not return normally

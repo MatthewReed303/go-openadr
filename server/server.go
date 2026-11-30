@@ -38,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
@@ -146,19 +147,42 @@ type Config struct {
 	Limits Limits
 	// Now replaces the clock, for tests.
 	Now func() time.Time
+	// Authorizer, when set, is asked before every operation of a client
+	// and every notification, after the checks of the VTN itself, and can
+	// refuse them: see Authorizer. Nil asks nothing.
+	Authorizer Authorizer
+	// OnAuthorization receives every decision of the Authorizer; see
+	// AuthorizationDecision. It runs on a goroutine of its own while the
+	// goroutine that asked waits for it, and must return at once. One that
+	// does not return normally is logged and changes nothing. It needs an
+	// Authorizer: New fails without one.
+	OnAuthorization func(AuthorizationDecision)
+	// OnRequestDone receives what became of every request, once it has
+	// been answered or has ended without an answer; see RequestReport. It
+	// runs as OnAuthorization does, after the answer was written and before
+	// ServeHTTP returns.
+	OnRequestDone func(RequestReport)
 }
 
 // WebhookSender is what the VTN needs to notify by webhook. *webhook.Sender
 // implements it.
 type WebhookSender interface {
 	// Verify checks, before a subscription is accepted, that a callback
-	// URL may be used and that a webhook answers there. Its error is shown
-	// to the client that named the URL. It is called on a goroutine of the
-	// VTN; one that does not return normally is logged (see Config.Logger)
-	// and the URL is refused as one that "could not be verified".
+	// URL may be used and that a webhook answers there: a delegated
+	// decision point, which must refuse a URL the VTN must not send to
+	// (webhook.Sender refuses what is not https or not public). Its error
+	// is shown to the client that named the URL. It is called on a
+	// goroutine of the VTN, with the request's context; one that does not
+	// return normally (a panic, runtime.Goexit) is logged (see
+	// Config.Logger) and the URL is refused as one that "could not be
+	// verified". A subscription whose client went away before every URL
+	// was verified is not stored.
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
-	// bearerToken is empty when the subscription has none.
+	// bearerToken is empty when the subscription has none. It is called on
+	// a goroutine of its own while the request that changed the object
+	// waits for it; one that does not return normally is logged and costs
+	// that notification only.
 	Send(callbackURL, bearerToken string, body []byte)
 }
 
@@ -180,7 +204,8 @@ type MQTTConfig struct {
 
 // MQTTPublisher is what the VTN needs to notify by MQTT.
 type MQTTPublisher interface {
-	// Publish sends a message in the background and returns at once.
+	// Publish sends a message in the background and returns at once. It is
+	// called as WebhookSender.Send is.
 	Publish(topic string, body []byte)
 }
 
@@ -214,6 +239,17 @@ type Server struct {
 	writing sync.Mutex
 	now     func() time.Time
 	mux     *http.ServeMux
+
+	authorizer      Authorizer
+	onAuthorization func(AuthorizationDecision)
+	onRequestDone   func(RequestReport)
+	// tracking says requests are recorded while they are served, for
+	// their RequestReport and the IDs of their decisions; requests counts
+	// them.
+	tracking bool
+	requests atomic.Uint64
+	// closed is set by Close: a decision that allows after it refuses.
+	closed atomic.Bool
 }
 
 // New returns a Server for cfg.
@@ -233,6 +269,8 @@ func newServer(cfg Config) (*Server, error) {
 		return nil, errors.New("server: Config.Validator is required")
 	case cfg.TokenURL == "" && cfg.Validator != nil:
 		return nil, errors.New("server: Config.TokenURL is required")
+	case cfg.OnAuthorization != nil && cfg.Authorizer == nil:
+		return nil, errors.New("server: Config.OnAuthorization needs a Config.Authorizer")
 	}
 	if cfg.Validator == nil {
 		// Nobody can authenticate: every token is unknown.
@@ -267,6 +305,11 @@ func newServer(cfg Config) (*Server, error) {
 		limits:    newLimits(cfg.Limits),
 		now:       cfg.Now,
 		mux:       http.NewServeMux(),
+
+		authorizer:      cfg.Authorizer,
+		onAuthorization: cfg.OnAuthorization,
+		onRequestDone:   cfg.OnRequestDone,
+		tracking:        cfg.Authorizer != nil || cfg.OnRequestDone != nil,
 	}
 	if cfg.Outbox != nil {
 		sender, ok := cfg.Webhooks.(ConfirmingSender)
@@ -410,7 +453,9 @@ func (s *Server) routes(cfg Config) {
 }
 
 // authorized authenticates the request and requires scope before calling h.
-// An empty scope requires authentication only.
+// An empty scope requires authentication only. The order is the
+// specification's: the token, then the scope; then the Limiter, and in h
+// the request itself, the access rules and the Authorizer.
 func (s *Server) authorized(scope string, h handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get("Authorization")
@@ -420,7 +465,9 @@ func (s *Server) authorized(scope string, h handler) http.Handler {
 			// A client that does not authenticate, on a VTN that lets it.
 			// It has no client ID, and so no objects and no targets.
 			id := auth.Identity{Scopes: []string{auth.ScopeReadTargets}}
+			identified(r, "", true)
 			if scope != "" && !id.Allows(scope) {
+				classify(r, OutcomeUnauthenticated, nil)
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				s.problem(w, r, http.StatusUnauthorized, "this operation needs a bearer token")
 				return
@@ -434,12 +481,14 @@ func (s *Server) authorized(scope string, h handler) http.Handler {
 		scheme, token, ok := strings.Cut(header, " ")
 		token = strings.TrimSpace(token)
 		if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
+			classify(r, OutcomeUnauthenticated, nil)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			s.problem(w, r, http.StatusUnauthorized, "a bearer token is required")
 			return
 		}
-		id, err := s.validator.Validate(r.Context(), token)
+		id, err := s.validate(r, token)
 		if errors.Is(err, auth.ErrInvalidToken) {
+			classify(r, OutcomeUnauthenticated, err)
 			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 			s.problem(w, r, http.StatusUnauthorized, "the bearer token is invalid or has expired")
 			return
@@ -450,11 +499,19 @@ func (s *Server) authorized(scope string, h handler) http.Handler {
 			// taken for all of them.
 			err = errNoClientID
 		}
+		if errors.Is(err, ErrDecisionEnded) {
+			classify(r, OutcomeDecisionEnded, err)
+			s.problem(w, r, http.StatusServiceUnavailable, "")
+			return
+		}
 		if err != nil {
+			classify(r, OutcomeValidatorFailed, err)
 			s.fail(w, r, err)
 			return
 		}
+		identified(r, id.ClientID, false)
 		if scope != "" && !id.Allows(scope) {
+			classify(r, OutcomeScope, nil)
 			s.problem(w, r, http.StatusForbidden, "the token lacks the scope "+scope)
 			return
 		}
@@ -463,6 +520,24 @@ func (s *Server) authorized(scope string, h handler) http.Handler {
 		}
 		h(w, r, id)
 	})
+}
+
+// validate asks the Validator about token. A Validator that panics has
+// failed; one that calls runtime.Goexit ends the request's goroutine, and
+// is reported as failed. One that accepts the token after the request's
+// context ended has refused, with ErrDecisionEnded: the client is gone, and
+// nothing is done on its behalf.
+func (s *Server) validate(r *http.Request, token string) (id auth.Identity, err error) {
+	// Until it has returned, the Validator has failed.
+	classify(r, OutcomeValidatorFailed, errNotReturned)
+	if fail := guard.Try("Config.Validator", func() { id, err = s.validator.Validate(r.Context(), token) }); fail != nil {
+		return auth.Identity{}, fail
+	}
+	classify(r, OutcomeAnswered, nil)
+	if err == nil && r.Context().Err() != nil {
+		return auth.Identity{}, ErrDecisionEnded
+	}
+	return id, err
 }
 
 // errNoClientID is the error of a Validator that accepted a token and
@@ -578,8 +653,29 @@ type forbidden string
 
 func (f forbidden) Error() string { return string(f) }
 
+// hidden is the error of an object the client may not know of, answered
+// as its err: the object exists, and belongs to another client or has
+// targets the client was not granted.
+type hidden struct{ err error }
+
+func (h *hidden) Error() string { return h.err.Error() }
+func (h *hidden) Unwrap() error { return h.err }
+
+// errHidden is the error of a hidden object, answered 404.
+var errHidden error = &hidden{err: openadr.ErrNotFound}
+
 // fail answers a request with the problem that fits err.
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if t := trackOf(r); t != nil && t.outcome == OutcomeAnswered {
+		t.err = err
+		var h *hidden
+		switch {
+		case errors.As(err, &h):
+			t.outcome = OutcomeHidden
+		case errors.As(err, new(forbidden)):
+			t.outcome = OutcomeForbidden
+		}
+	}
 	var (
 		invalid    *openadr.ValidationError
 		constraint *storage.ConstraintError

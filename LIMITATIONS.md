@@ -46,6 +46,34 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   objects is not told apart from a long result: end it with the context or
   by breaking out of the loop.
 
+## Decision points
+
+[SECURITY.md](SECURITY.md#decision-points) lists the decision points. They do
+not cover:
+
+- **Answers that do nothing.** `server.Config.Authorizer` is not asked about
+  `GET /auth/server`, `POST /auth/token`, the 501 of an operation the VTN does
+  not serve, or the 404 and 405 of a path or method it does not have. A
+  `TokenHandler` on `/auth/token` decides for itself.
+- **The MQTT topics of Business Logic.** A message to the topics of a program,
+  an event or all VENs is not asked about; who reads it is the broker's ACL.
+  Messages to the topics of one VEN are asked about.
+- **Redelivery.** A notification the `Outbox` recorded is not asked about
+  again when it is sent again, after a restart or a failed attempt.
+- **Grants that last.** An open WebSocket and a stored subscription are not
+  decided again; their notifications are, one by one. Whether a subscriber
+  reads every object is what its token allowed when it subscribed.
+- **The client side.** `client` has no decision point for what it sends: its
+  scopes come from the token, and an `http.Client` with a transport of the
+  application's is where to put one. The WebSocket and MQTT `Subscriber`s
+  deliver what arrives to `Notify`, which decides.
+- **Discovery.** `discovery.Browse` returns addresses; nothing it finds is
+  trusted until the VTN at that address is reached over TLS and authenticated.
+- **Code that ends the request's goroutine.** A `Validator`, `Limiter`,
+  `Authorizer` or store that calls `runtime.Goexit` on the goroutine of a
+  request ends that request: `net/http` closes the connection without an
+  answer. What the store did before it ended stays done, and is not notified.
+
 ## Verification
 
 - Tested against the images of

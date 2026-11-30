@@ -184,6 +184,29 @@ func (s *Subscriber) Close() error {
 	return nil
 }
 
+// deliver hands n to OnReceived and Notify. What does not return normally
+// is reported once calling is released, which it is also when a callback
+// ends the goroutine.
+func (s *Subscriber) deliver(ctx context.Context, n openadr.Notification) {
+	var received, notified *guard.Failure
+	defer func() {
+		s.log.Report(received)
+		s.log.Report(notified)
+	}()
+	s.calling.Lock()
+	defer s.calling.Unlock()
+	if s.stopped() {
+		return
+	}
+	if s.cfg.Metrics != nil {
+		received = guard.Try("Metrics.OnReceived", s.cfg.Metrics.OnReceived)
+	}
+	// Not after a Close that came meanwhile, from OnReceived for one.
+	if !s.stopped() {
+		notified = guard.Try("Notify", func() { s.cfg.Notify(ctx, n) })
+	}
+}
+
 // stopped reports whether Close has been called.
 func (s *Subscriber) stopped() bool {
 	select {
@@ -205,8 +228,36 @@ func (s *Subscriber) metric(callback string, f func(Metrics)) {
 	}
 }
 
+// run runs the Subscriber until it is closed. A callback that ends its
+// goroutine with runtime.Goexit (Dial, Notify, the Metrics) ends the
+// connection it was on, and a new goroutine takes over, as after a lost
+// connection.
 func (s *Subscriber) run() {
-	defer close(s.done)
+	normal := false
+	defer func() {
+		if normal {
+			close(s.done)
+			return
+		}
+		s.mu.Lock()
+		stream := s.stream
+		s.stream = nil
+		select {
+		case <-s.connected:
+			s.connected = make(chan struct{})
+		default:
+		}
+		s.mu.Unlock()
+		if stream != nil {
+			_ = stream.Close()
+		}
+		go s.run()
+	}()
+	s.loop()
+	normal = true
+}
+
+func (s *Subscriber) loop() {
 	s.runner.Store(goid.ID())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -275,23 +326,7 @@ func (s *Subscriber) run() {
 				s.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
 				break
 			}
-			// What does not return normally is reported once calling is
-			// released.
-			var received, notified *guard.Failure
-			s.calling.Lock()
-			if !s.stopped() {
-				if s.cfg.Metrics != nil {
-					received = guard.Try("Metrics.OnReceived", s.cfg.Metrics.OnReceived)
-				}
-				// Not after a Close that came meanwhile, from OnReceived
-				// for one.
-				if !s.stopped() {
-					notified = guard.Try("Notify", func() { s.cfg.Notify(ctx, n) })
-				}
-			}
-			s.calling.Unlock()
-			s.log.Report(received)
-			s.log.Report(notified)
+			s.deliver(ctx, n)
 		}
 		_ = stream.Close()
 		s.mu.Lock()

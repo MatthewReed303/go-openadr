@@ -43,12 +43,18 @@ func (s *Server) topics(base string, withCreate bool) openadr.Topics {
 	return t
 }
 
-func (s *Server) writeTopics(w http.ResponseWriter, r *http.Request, t openadr.Topics) {
+func (s *Server) writeTopics(w http.ResponseWriter, r *http.Request, id auth.Identity, objectID string, t openadr.Topics) {
+	if !s.authorize(w, r, id, "", objectID, nil) {
+		return
+	}
 	body, err := s.codec.MarshalTopics(t)
 	s.write(w, r, http.StatusOK, body, err)
 }
 
-func (s *Server) getNotifiers(w http.ResponseWriter, r *http.Request, _ auth.Identity) {
+func (s *Server) getNotifiers(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	if !s.authorize(w, r, id, "", "", nil) {
+		return
+	}
 	n := openadr.Notifiers{Webhook: s.webhooks != nil, WebSocket: s.sockets != nil}
 	if s.mqtt != nil {
 		n.MQTT = &openadr.MQTTBinding{URIs: s.mqtt.URIs, Serialization: "JSON", Authentication: s.mqtt.Authentication}
@@ -63,12 +69,12 @@ func (s *Server) mqttRoutes(op func(method, path, scope string, h handler)) {
 	// read every object. (The document asks for a scope "read_bl" on some
 	// of them, which it does not define.)
 	for _, kind := range []string{"programs", "events", "reports", "subscriptions", "vens", "resources"} {
-		op("GET", root+kind, auth.ScopeReadAll, func(w http.ResponseWriter, r *http.Request, _ auth.Identity) {
-			s.writeTopics(w, r, s.topics(kind, true))
+		op("GET", root+kind, auth.ScopeReadAll, func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+			s.writeTopics(w, r, id, "", s.topics(kind, true))
 		})
 	}
 	program := func(suffix string, withCreate bool) handler {
-		return func(w http.ResponseWriter, r *http.Request, _ auth.Identity) {
+		return func(w http.ResponseWriter, r *http.Request, client auth.Identity) {
 			id, err := pathID(r)
 			if err == nil {
 				_, err = s.store.Programs().Get(r.Context(), id)
@@ -77,7 +83,7 @@ func (s *Server) mqttRoutes(op func(method, path, scope string, h handler)) {
 				s.fail(w, r, err)
 				return
 			}
-			s.writeTopics(w, r, s.topics("programs/"+id+suffix, withCreate))
+			s.writeTopics(w, r, client, id, s.topics("programs/"+id+suffix, withCreate))
 		}
 	}
 	op("GET", root+"programs/{id}", auth.ScopeReadAll, program("", false))
@@ -90,14 +96,14 @@ func (s *Server) mqttRoutes(op func(method, path, scope string, h handler)) {
 			if err == nil {
 				var v openadr.VEN
 				if v, err = s.store.VENs().Get(r.Context(), venID); err == nil && !owns(id, v.ClientID) {
-					err = openadr.ErrNotFound
+					err = errHidden
 				}
 			}
 			if err != nil {
 				s.fail(w, r, err)
 				return
 			}
-			s.writeTopics(w, r, s.topics("vens/"+venID+suffix, withCreate))
+			s.writeTopics(w, r, id, venID, s.topics("vens/"+venID+suffix, withCreate))
 		}
 	}
 	op("GET", root+"vens/{id}", auth.ScopeReadVENObjects, ven("", false))
@@ -110,7 +116,10 @@ func (s *Server) mqttRoutes(op func(method, path, scope string, h handler)) {
 func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject) {
 	verb := "/" + strings.ToLower(string(op))
 	prefix := s.mqtt.TopicPrefix
-	send := func(topic string, shown []string) {
+	// send publishes to a topic; ven is the ven whose topic it is, and nil
+	// for a topic of Business Logic, about which the Authorizer is not
+	// asked: the VTN does not know who reads it.
+	send := func(topic string, shown []string, ven *openadr.VEN) {
 		body, err := s.codec.MarshalNotification(openadr.Notification{
 			ObjectType: sub.kind, Operation: op, Object: sub.object(shown), Targets: shown,
 		})
@@ -118,44 +127,61 @@ func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject)
 			s.logNotify(sub, err)
 			return
 		}
+		if ven != nil && !s.notificationAllowed(ctx, ven.ClientID, false, sub, body,
+			NotificationDecision{Operation: op, Mechanism: MechanismMQTT, Topic: prefix + topic, VENID: ven.ID}) {
+			return
+		}
 		s.notified(MechanismMQTT, sub, op)
-		s.mqtt.Publisher.Publish(prefix+topic, body)
+		s.logger.CallIsolated("MQTTPublisher.Publish", func() { s.mqtt.Publisher.Publish(prefix+topic, body) })
 	}
 	single := op != openadr.OperationCreate // an object has no topic for its own creation
 
 	switch sub.kind {
 	case openadr.ObjectProgram:
-		send("programs"+verb, sub.targets)
+		send("programs"+verb, sub.targets, nil)
 		if single {
-			send("programs/"+sub.id+verb, sub.targets)
+			send("programs/"+sub.id+verb, sub.targets, nil)
 		}
 		s.publishToVENs(ctx, sub, "/programs"+verb, send)
 	case openadr.ObjectEvent:
-		send("events"+verb, sub.targets)
-		send("programs/"+sub.programID+"/events"+verb, sub.targets)
+		send("events"+verb, sub.targets, nil)
+		send("programs/"+sub.programID+"/events"+verb, sub.targets, nil)
 		s.publishToVENs(ctx, sub, "/events"+verb, send)
 	case openadr.ObjectReport:
-		send("reports"+verb, nil)
+		send("reports"+verb, nil, nil)
 	case openadr.ObjectSubscription:
-		send("subscriptions"+verb, nil)
+		send("subscriptions"+verb, nil, nil)
 	case openadr.ObjectVEN:
-		send("vens"+verb, nil)
+		send("vens"+verb, nil, nil)
 		if single {
-			send("vens/"+sub.id+verb, nil)
+			send("vens/"+sub.id+verb, nil, &openadr.VEN{Metadata: openadr.Metadata{ID: sub.id}, ClientID: sub.owner})
 		}
 	case openadr.ObjectResource:
-		send("resources"+verb, nil)
-		send("vens/"+sub.venID+"/resources"+verb, nil)
+		send("resources"+verb, nil, nil)
+		send("vens/"+sub.venID+"/resources"+verb, nil, s.venOf(ctx, sub.venID))
 	case openadr.ObjectResourceGroup:
 		// Not of OpenADR 3.1.0, which has no topic for it: nobody is
 		// notified of resource groups.
 	}
 }
 
+// venOf returns the ven with the ID, for an Authorizer: what is known of
+// it when it cannot be read, and nil without an Authorizer.
+func (s *Server) venOf(ctx context.Context, venID string) *openadr.VEN {
+	if s.authorizer == nil {
+		return nil
+	}
+	v, err := s.store.VENs().Get(ctx, venID)
+	if err != nil {
+		v = openadr.VEN{Metadata: openadr.Metadata{ID: venID}}
+	}
+	return &v
+}
+
 // publishToVENs sends a program or event to the topic of every ven that
 // may see it: an object without targets to all of them, one with targets to
 // those that were granted one of them, showing those.
-func (s *Server) publishToVENs(ctx context.Context, sub subject, suffix string, send func(topic string, shown []string)) {
+func (s *Server) publishToVENs(ctx context.Context, sub subject, suffix string, send func(topic string, shown []string, ven *openadr.VEN)) {
 	vens, err := s.store.VENs().List(ctx, storage.VENFilter{})
 	if err != nil {
 		s.logNotify(sub, err)
@@ -172,7 +198,7 @@ func (s *Server) publishToVENs(ctx context.Context, sub subject, suffix string, 
 			grants[v.ClientID] = granted
 		}
 		if shown, visible := (targetView{match: granted}).show(sub.targets); visible {
-			send("vens/"+v.ID+suffix, shown)
+			send("vens/"+v.ID+suffix, shown, &v)
 		}
 	}
 }

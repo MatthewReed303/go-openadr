@@ -1,5 +1,72 @@
 # go-openadr Releases
 
+## v0.10.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.9.1
+
+Engineering policy 1.7: decision points the application defines (SEC-R02) and the facts it is told about them (OBS-R02). The API changes are additions only (gorelease against v0.9.1: compatible). Nothing that is unset changes what a VTN, a client or a handler does or costs.
+
+### Added
+
+- **`server.Config.Authorizer`**, a supplemental decision point (`server.Authorizer`, `server.AuthorizationRequest`, `server.NotificationDecision`). It is asked once for every operation, after the VTN's own checks (token, scope, `Limiter`, path, body, the object the client may see, the access rules of a write) and before any effect, with the client ID and scopes the `Validator` returned, the remote address, the operation, the object type and ID, a copy of the object and a copy of the query. It is also asked before each notification by webhook or WebSocket and before each message to the MQTT topics of one VEN. It can only refuse. Its error selects a Problem answer: 400, 401, 404, 409, 429, 500 or 503 for the sentinels of `openadr`, and 403 for any other error. The text of the error is never sent. A refused notification is dropped and the subscription kept. A panic refuses with 500. An allow after `Close`, or after the client went away, refuses with **`server.ErrDecisionEnded`** (503, matches `openadr.ErrUnavailable`).
+- **`server.Config.OnAuthorization`** (`server.AuthorizationDecision`, `server.DecisionOutcome`) receives every decision. **`server.Config.OnRequestDone`** (`server.RequestReport`, `server.RequestOutcome`) receives what became of every request: answered, not answered, unauthenticated, validator failed, scope, limited, forbidden, hidden, refused or decision ended. The two are joined by a request ID. `OnAuthorization` without an `Authorizer` is a configuration error.
+- **`(*server.Server).MetricsExtensions()`** says which of `NotificationMetrics` and `SocketMetrics` the configured `Metrics` implements. A wrapper that embeds a `Metrics` implements neither, and so silently loses those callbacks.
+- **`webhook.Handler.Authorize`** (`webhook.NotificationRequest`) is asked after the bearer token and the decoding, before `Notify`. It gets a copy of the notification, whether the token was checked, and the connection's remote address and TLS state. A refusal answers 403, or 503 for an error that matches `openadr.ErrUnavailable`. A panic answers 500. An allow after the request ended answers 503 (**`webhook.ErrDecisionEnded`**). **`webhook.Handler.OnNotification`** (`webhook.NotificationReport`, `webhook.NotificationOutcome`) receives what became of every request.
+- **`auth.IssuerConfig.OnToken`** (`auth.TokenReport`, `auth.TokenOutcome`) receives what became of every request of the token endpoint: the outcome, the status, the client ID claimed (cut to 256 bytes) and whether it authenticated, and the scopes issued. It never gets a secret or a token.
+- SECURITY.md has a section on decision points: which are delegated and which supplemental, what identity each sees, what a failure does, and what a decision grants. LIMITATIONS.md lists what the decision points do not cover. OBSERVABILITY.md has a section on the security-relevant facts. ERRORS.md maps refusals to answers. API.md and `docs/api` (regenerated) cover the new API.
+
+### Changed
+
+- **A `Validator` that panics is answered 500**, where `net/http` closed the connection before. One that accepts a token after the request's context ended is answered 503, and the request has no effect.
+- **A `Limiter` that panics is answered 500**, and the request has no effect.
+- **A verification by `WebhookSender.Verify` that succeeds after the client went away stores no subscription**; the request is answered 503.
+- **`Metrics` callbacks of the VTN, `WebhookSender.Send` and `MQTTPublisher.Publish` run on a goroutine of their own while the request waits.** So a callback that calls `runtime.Goexit` no longer ends the request or cuts the notifications short. This costs a goroutine per call, and only when they are configured.
+- Who notices: only an application whose `Validator`, `Limiter` or callbacks panic, call `runtime.Goexit` or return after the client left. Each now gets the documented answer instead of a dropped connection, a request that took effect late, or a component that stopped. No consumer has to change. openadrctl (v0.7.2) and openadr-interop (v0.6.0) can take v0.10.0 when they next update; neither needs to change in lockstep.
+
+### Fixed
+
+- **Application code that calls `runtime.Goexit` no longer stops the component that called it.** `recover` does not see `runtime.Goexit`, and in these places it ended a goroutine that the module needed:
+  - **VTN:** a `WebhookSender.Verify` that ends this way counts as not verified, and a request with more callback URLs than are verified at a time is still answered. With an `Outbox`, the outbox loop starts again and the callback URL being delivered is released. `OnSocketOpened` gives the connection back.
+  - **Webhook sender:** a worker starts again, and an `http.Client` transport that panics or ends this way fails the attempt. Before, a panic in the transport was not recovered.
+  - **WebSocket and MQTT subscribers:** they reconnect, and `Close` returns.
+  - **MQTT publisher and connection reader:** they go on.
+  - **`auth.JWTValidator`:** a key-set fetch that ends this way lets the next fetch happen. A panic in its `HTTPClient` transport fails the fetch, where it was not recovered before. So does a `JWTConfig.Now` that does not return normally when a fetch ends.
+- An `OnNotification` of the VTN's `NotificationMetrics` that ends this way no longer cuts a fan-out short or leaves a WebSocket queue slot taken. A `Send`, `Publish` or `OnResponse` that ends this way no longer cuts the notifications or the answer short.
+
+### Tests
+
+- `server/authorize_test.go` covers the Authorizer:
+  - `TestAuthorizerRefuseAllSweep` sends every operation of the VTN to an Authorizer that refuses everything. Each operation is asked about once, answered with a 403 Problem, and stores, verifies, notifies and publishes nothing.
+  - `TestAuthorizerSweepAllows`: an Authorizer that allows changes nothing.
+  - `TestAuthorizerRefusals`: every sentinel maps to its status.
+  - `TestAuthorizationRequest`: what the Authorizer is asked.
+  - `TestAuthorizerSupplemental`: it cannot widen what the VTN allows.
+  - `TestAuthorizerNotifications`: webhook, WebSocket and the topics of a VEN.
+  - `TestAuthorizerPanicAndGoexit`, `TestAuthorizerLateDecision` (after `Close` and after the client left), `TestAuthorizerBlockingHoldsItsRequest`.
+  - `TestCrossVENAccess`: one VEN cannot read, change or delete another's VENs, resources, reports, subscriptions or topics, and is answered 404.
+  - `TestValidatorFailures`, `TestLimiterFailures`, `TestRequestNotAnswered`, `TestRequestReportAnonymous`, `TestDecisionObserversThatPanic`, `TestMetricsExtensions`, `TestOnAuthorizationNeedsAuthorizer`.
+  - `server/paths_test.go`: an object the VTN cannot encode, the topics of a ven the store cannot read, an update whose new callback URL is not verified, URLs still waiting to be verified when the client goes away, an outbox that cannot record, and an Authorizer without `OnRequestDone`.
+- `server/goexit_test.go` and `TestOutboxCallsThatGoexit` cover Goexit in the VTN:
+  - `TestVerifyThatDoesNotReturn` (one and six URLs), `TestVerifyAfterTheRequestEnded`.
+  - `TestCallbacksThatDoNotReturnOnTheRequestPath`: `OnRequest`, `OnResponse`, `OnNotification`, `Send`, `Publish`.
+  - `TestSocketMetricsThatDoNotReturn`.
+  - `TestOutboxCallsThatGoexit`: every outbox call.
+- `TestServeHTTPAllocationBudgetUnset` holds a request to a VTN with nothing optional configured to the allocations of v0.9.1 (`server/budget_test.go`, per Go release).
+- Same-package tests:
+  - `notification/webhook`: `TestHandlerAuthorize`, `TestHandlerAuthorizeFailures`, `TestHandlerReports`, `TestSenderWorkerThatGoexits`, `TestSenderTransportThatDoesNotReturn`.
+  - `auth`: `TestJWTFetchThatDoesNotReturn`, `TestJWTClockThatDoesNotReturn`, `TestIssuerOnToken`.
+  - `notification/mqtt` and `internal/mqtt`: `TestCallbacksThatGoexit` (with a lost connection for `OnDisconnected`), `TestDeliverAfterClose`, `TestOnMessageThatGoexits`.
+  - `notification/websocket`: `TestCallbacksThatGoexit` and `TestDeliverAfterClose`, the package's first tests.
+  - `internal/guard`: `TestIsolate`.
+- `e2e`: `TestAuthorizerPolicy` runs an application policy over TLS against the clients. Refused reads come back 404, refused writes 403, refused notifications are not sent over the WebSocket, and every decision and request is reported.
+
+### CI
+
+- Engineering policy 1.7 (`.otfabric/policy.yaml`); the docs workflow checks against policy v1.7.0.
+
+---
+
 ## v0.9.1
 
 **Date:** 2026-11-29

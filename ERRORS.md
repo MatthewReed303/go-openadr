@@ -64,6 +64,7 @@ All in package `openadr`, unless a package is named.
 | `ErrProtocol` | an answer that is not what the protocol says it is |
 | `ErrClosed` | the use of something after it was closed: `Next` on a closed notification stream, `Ready` on a closed subscriber, a write to a closed `storage.File`; and what the webhook sender reports for a notification it gave up on because it was closed |
 | `auth.ErrInvalidToken` | what a `Validator` returns for a token that is unknown, malformed or expired |
+| `server.ErrDecisionEnded`, `webhook.ErrDecisionEnded` | the refusal of an operation or notification whose decision allowed it too late (after `Close`, or after the request ended); both match `ErrUnavailable` |
 | `storage.ErrCorrupt` | `storage.OpenFile` on a journal it cannot replay |
 | `storage.ErrReadOnly` | every write to a `storage.File` after one the journal could not take |
 | `timeline.ErrTooLarge` | a table of more than about a million rows |
@@ -215,6 +216,13 @@ notification is not an error: `Next` passes over it.
 a logger, and connects again. `NewSubscriber` fails only without `Dial` or
 `Notify`, and `Ready` only when its context ends or the subscriber is closed.
 
+A `webhook.Handler` with `Authorize` answers a notification it refuses with
+403, or 503 for an error that matches `openadr.ErrUnavailable`, and does not
+call `Notify`. An `Authorize` that panics is answered 500; one that allows
+after the request's context ended is answered 503, and
+`NotificationReport.Err` is `webhook.ErrDecisionEnded`, which matches
+`openadr.ErrUnavailable`.
+
 ## Tables (`timeline`)
 
 | Situation | Error |
@@ -270,6 +278,28 @@ applied; the store goes on accepting changes.
 | `auth.ErrInvalidToken` | Unknown, malformed or expired token | 401 |
 | anything else | The validator failed | 500, logged |
 | nil, with an identity without a `ClientID` | The validator named no client | 500, logged |
+| a panic | The validator failed | 500, logged |
+| nil, after the request's context ended | The client went away while it was validated | 503, `server.ErrDecisionEnded`, nothing done |
+
+`server.Config.Authorizer` refuses with an error that selects the answer, a
+problem object; the text of the error is not sent:
+
+| Error the Authorizer returns | The VTN answers |
+|-------|-----------------|
+| `*openadr.ValidationError` | 400, its field and reason the detail |
+| `openadr.ErrBadRequest`, `openadr.ErrInvalid` | 400 |
+| `openadr.ErrUnauthorized` | 401, with `WWW-Authenticate` |
+| `openadr.ErrNotFound` | 404, as for an object that does not exist |
+| `openadr.ErrConflict` | 409 |
+| `openadr.ErrTooManyRequests` | 429 |
+| `openadr.ErrServer` | 500 |
+| `openadr.ErrUnavailable` | 503 |
+| any other error | 403 |
+| a panic | 500, logged |
+| nil, after `Close` or after the request's context ended | 503; `AuthorizationDecision.Err` is `server.ErrDecisionEnded`, which matches `openadr.ErrUnavailable` |
+
+A refused notification is not sent, and nothing is answered for it: it is
+reported to `Config.OnAuthorization`.
 
 `auth.JWTValidator` returns `ErrInvalidToken` for every way a token can be
 wrong, without saying which: a bad signature, an algorithm that does not go

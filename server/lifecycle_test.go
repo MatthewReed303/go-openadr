@@ -73,6 +73,9 @@ type armed struct {
 	mu   sync.Mutex
 	name string
 	when func() bool
+	// goexit makes the call end its goroutine with runtime.Goexit instead
+	// of panicking.
+	goexit bool
 }
 
 func (a *armed) arm(name string, when func() bool) {
@@ -90,7 +93,11 @@ func (a *armed) check(name string) {
 	if hit {
 		a.name = ""
 	}
+	goexit := a.goexit
 	a.mu.Unlock()
+	if hit && goexit {
+		runtime.Goexit()
+	}
 	if hit {
 		guardtest.Stop()
 	}
@@ -248,6 +255,74 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 		}
 		return n >= 2
 	})
+}
+
+// What the outbox calls on its way, and ends its goroutine with
+// runtime.Goexit, releases what it held: the notification is delivered
+// after all, and the loop goes on.
+func TestOutboxCallsThatGoexit(t *testing.T) {
+	a := &armed{goexit: true}
+	mem := storage.NewMemory()
+	sender := &confirming{a: a, sent: make(chan string, 64)}
+	vtn, err := server.New(server.Config{Store: store{mem, a}, Validator: tokens, TokenURL: "https://idp.example/token",
+		Webhooks: sender, Outbox: outbox{mem, a}, RedeliverEvery: 10 * time.Millisecond,
+		Now: func() time.Time { a.check("Now"); return time.Now() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = vtn.Close() }()
+	program := call(vtn, "POST", "/programs", "bl", `{"programName":"p"}`)
+	programID, _ := program.json["id"].(string)
+	sub := `{"clientName":"c","objectOperations":[{"objects":["EVENT"],"operations":["CREATE"],"callbackUrl":"https://example.com/hook"}]}`
+	if r := call(vtn, "POST", "/subscriptions", "bl", sub); r.status != 201 {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	delivered := func(name string) {
+		t.Helper()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case body := <-sender.sent:
+				if strings.Contains(body, `"`+name+`"`) {
+					return
+				}
+			case <-timer.C:
+				t.Fatalf("%s was not delivered", name)
+			}
+		}
+	}
+	inNext := func() bool { return calledFrom("server.(*outbox).next") && !calledFrom("server.(*outbox).confirmed") }
+	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
+	inRun := func() bool { return calledFrom("server.(*outbox).run") }
+	for i, site := range []struct {
+		arm  string
+		when func() bool
+		// loop says the loop calls it by itself, without a notification.
+		loop bool
+	}{
+		{"SendConfirmed", nil, false},
+		{"Deliveries", inNext, false},
+		{"Get", inNext, false},
+		{"Now", inNext, false},
+		{"RemoveDelivery", inConfirmed, false},
+		{"Deliveries", inRun, true},
+	} {
+		a.arm(site.arm, site.when)
+		hit := func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.name == "" }
+		if site.loop {
+			for deadline := time.Now().Add(10 * time.Second); !hit() && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		name := fmt.Sprintf("event-%d", i)
+		// On a goroutine of its own: a site on the request's path ends it.
+		go call(vtn, "POST", "/events", "bl", `{"programID":"`+programID+`","eventName":"`+name+`"}`)
+		delivered(name)
+		if !hit() {
+			t.Errorf("%s: %s was not called there", name, site.arm)
+		}
+	}
 }
 
 // stopping is Metrics, NotificationMetrics and SocketMetrics whose every

@@ -47,12 +47,17 @@ func VENScopes() []string {
 // Validator is answered with 500.
 var ErrInvalidToken = errors.New("auth: invalid token")
 
-// Identity is the client a bearer token belongs to.
+// Identity is the client a bearer token belongs to: a validated
+// credential, as far as the Validator that returned it validates. The VTN
+// believes it entirely.
 type Identity struct {
 	// ClientID is the OAuth2 client identifier. The VTN writes it into the
 	// objects a VEN creates and uses it to decide what a VEN may see.
 	ClientID string
-	Scopes   []string
+	// Scopes are the OAuth2 scopes of the token: they decide which
+	// operations the client may ask for, and read_all makes it Business
+	// Logic.
+	Scopes []string
 }
 
 // HasScope reports whether the identity was granted scope.
@@ -81,6 +86,20 @@ func (id Identity) Allows(scope string) bool {
 
 // Validator resolves a bearer token to the identity it was issued to.
 // Implementations must be safe for concurrent use.
+//
+// A VTN's Validator is a delegated decision point: the VTN hands it the
+// authentication of every request that carries a token, and trusts the
+// client ID and scopes it returns completely. An implementation must check
+// that the token is genuine (signature or lookup), unexpired, and meant for
+// this VTN (audience), and return the client ID and scopes the identity
+// provider granted. It is called on the goroutine of the request, with the
+// request's context, before anything else of the request is done. An error
+// refuses: ErrInvalidToken with 401, any other error with 500 (503 when it
+// is the context's). One that panics refuses with 500 and is logged; one
+// that calls runtime.Goexit ends the request's goroutine, and net/http
+// closes the connection without an answer. One that returns an identity
+// after the request's context ended refuses with 503: the client is gone,
+// and nothing is done on its behalf.
 type Validator interface {
 	Validate(ctx context.Context, token string) (Identity, error)
 }

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
+	"github.com/otfabric/go-openadr/internal/guard"
 )
 
 // Client is an OAuth2 client known to an Issuer.
@@ -36,6 +37,64 @@ type IssuerConfig struct {
 	TokenTTL time.Duration
 	// Now replaces the clock, for tests.
 	Now func() time.Time
+	// OnToken receives what became of every request of the token endpoint;
+	// see TokenReport. It runs on a goroutine of its own while the
+	// request's waits for it, after the answer was written, and must
+	// return at once. One that does not return normally changes nothing.
+	OnToken func(TokenReport)
+}
+
+// TokenOutcome is what became of a request of the token endpoint.
+type TokenOutcome int
+
+const (
+	// TokenIssued: a token was issued, 200.
+	TokenIssued TokenOutcome = iota
+	// TokenInvalidClient: 401, an unknown client or a wrong secret.
+	TokenInvalidClient
+	// TokenInvalidScope: 400, a scope the client does not have.
+	TokenInvalidScope
+	// TokenInvalidRequest: 400 or 405, a request that is not a token
+	// request: another method, a body that is not a form, no grant_type.
+	TokenInvalidRequest
+	// TokenUnsupportedGrant: 400, a grant other than client_credentials.
+	TokenUnsupportedGrant
+)
+
+func (o TokenOutcome) String() string {
+	switch o {
+	case TokenIssued:
+		return "issued"
+	case TokenInvalidClient:
+		return "invalid client"
+	case TokenInvalidScope:
+		return "invalid scope"
+	case TokenInvalidRequest:
+		return "invalid request"
+	case TokenUnsupportedGrant:
+		return "unsupported grant"
+	}
+	return fmt.Sprintf("TokenOutcome(%d)", int(o))
+}
+
+// TokenReport is what became of a request of the token endpoint, as
+// IssuerConfig.OnToken receives it. Its stage is "answered": the answer
+// was written to the http.ResponseWriter.
+type TokenReport struct {
+	Outcome TokenOutcome
+	Status  int
+	// ClientID is the client: authenticated by its secret when the token
+	// was issued or its scope refused, and as the request claimed it
+	// otherwise; empty when the request named none. The secret is never
+	// in a report.
+	ClientID string
+	// Authenticated says the client's secret was checked and right.
+	Authenticated bool
+	// Scopes are the scopes of the token issued.
+	Scopes []string
+	// RemoteAddr is the network address of the client: an address, not
+	// an identity.
+	RemoteAddr string
 }
 
 // Issuer is an in-memory OAuth2 token service for the client-credentials
@@ -44,6 +103,7 @@ type IssuerConfig struct {
 //
 // An Issuer is safe for concurrent use.
 type Issuer struct {
+	onToken func(TokenReport)
 	clients map[string]Client
 	ttl     time.Duration
 	now     func() time.Time
@@ -71,6 +131,7 @@ func newIssuer(cfg IssuerConfig) (*Issuer, error) {
 		clients: make(map[string]Client, len(cfg.Clients)),
 		ttl:     cfg.TokenTTL,
 		now:     cfg.Now,
+		onToken: cfg.OnToken,
 		tokens:  make(map[string]grant),
 	}
 	if is.ttl <= 0 {
@@ -129,32 +190,58 @@ type tokenError struct {
 // ServeHTTP is the token endpoint. Client credentials are taken from HTTP
 // Basic authentication or from the client_id and client_secret form fields.
 func (is *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if is.onToken == nil {
+		is.serve(w, r, nil)
+		return
+	}
+	rep := &TokenReport{RemoteAddr: r.RemoteAddr}
+	is.serve(w, r, rep)
+	// The Issuer has no logger: a failure of OnToken is the application's
+	// to see, and changes nothing here.
+	_ = guard.Isolate("IssuerConfig.OnToken", func() { is.onToken(*rep) })
+}
+
+// refuse answers a token request with an error, and records it in rep.
+func refuse(w http.ResponseWriter, rep *TokenReport, outcome TokenOutcome, status int, code, description string) {
+	if rep != nil {
+		rep.Outcome, rep.Status = outcome, status
+	}
+	writeTokenError(w, status, code, description)
+}
+
+func (is *Issuer) serve(w http.ResponseWriter, r *http.Request, rep *TokenReport) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
-		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", "the token endpoint accepts POST only")
+		refuse(w, rep, TokenInvalidRequest, http.StatusMethodNotAllowed, "invalid_request", "the token endpoint accepts POST only")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 	if err := r.ParseForm(); err != nil {
-		writeTokenError(w, http.StatusBadRequest, "invalid_request", "the request body is not a valid form")
+		refuse(w, rep, TokenInvalidRequest, http.StatusBadRequest, "invalid_request", "the request body is not a valid form")
 		return
 	}
 	if gt := r.PostForm.Get("grant_type"); gt != "client_credentials" {
 		if gt == "" {
-			writeTokenError(w, http.StatusBadRequest, "invalid_request", "grant_type is missing")
+			refuse(w, rep, TokenInvalidRequest, http.StatusBadRequest, "invalid_request", "grant_type is missing")
 		} else {
-			writeTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "only client_credentials is supported")
+			refuse(w, rep, TokenUnsupportedGrant, http.StatusBadRequest, "unsupported_grant_type", "only client_credentials is supported")
 		}
 		return
 	}
 	client, ok := is.authenticate(r)
+	if rep != nil {
+		rep.ClientID, rep.Authenticated = client.ID, ok
+		if !ok {
+			rep.ClientID = claimedClient(r)
+		}
+	}
 	if !ok {
 		// A 401 carries a challenge (RFC 9110 section 15.5.2), also when
 		// the credentials came in the form: RFC 6749 section 5.2 requires
 		// one for HTTP Basic, and HTTP for every 401. Basic is the scheme
 		// a client authenticates with here.
 		w.Header().Set("WWW-Authenticate", `Basic realm="openadr"`)
-		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "unknown client or wrong secret")
+		refuse(w, rep, TokenInvalidClient, http.StatusUnauthorized, "invalid_client", "unknown client or wrong secret")
 		return
 	}
 
@@ -167,7 +254,7 @@ func (is *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if scopeToken(s) {
 					description = "scope " + s + " is not available to this client"
 				}
-				writeTokenError(w, http.StatusBadRequest, "invalid_scope", description)
+				refuse(w, rep, TokenInvalidScope, http.StatusBadRequest, "invalid_scope", description)
 				return
 			}
 			// RFC 6749 section 3.3: the scope is a set.
@@ -178,10 +265,9 @@ func (is *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", "")
-		return
-	}
+	// Since Go 1.24 crypto/rand.Read does not return an error: it ends the
+	// program instead.
+	_, _ = rand.Read(raw)
 	token := hex.EncodeToString(raw)
 	now := is.now()
 
@@ -207,6 +293,9 @@ func (is *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	is.tokens[token] = grant{identity: Identity{ClientID: client.ID, Scopes: slices.Clone(scopes)}, expires: now.Add(is.ttl)}
 	is.mu.Unlock()
 
+	if rep != nil {
+		rep.Outcome, rep.Status, rep.Scopes = TokenIssued, http.StatusOK, slices.Clone(scopes)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(tokenResponse{
@@ -262,6 +351,20 @@ func (is *Issuer) authenticate(r *http.Request) (Client, bool) {
 		return Client{}, false
 	}
 	return is.check(decodedID, decodedSecret)
+}
+
+// claimedClient returns the client ID a token request names, as it names
+// it: from HTTP Basic authentication or the form.
+// It is cut to 256 bytes: the request chose it.
+func claimedClient(r *http.Request) string {
+	id, _, ok := r.BasicAuth()
+	if !ok {
+		id = r.PostForm.Get("client_id")
+	}
+	if len(id) > 256 {
+		id = id[:256]
+	}
+	return id
 }
 
 // check compares the presented secret with the client's. It compares

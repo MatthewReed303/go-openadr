@@ -587,8 +587,19 @@ func (s *Sender) wait(ctx context.Context) error {
 
 // work attempts notifications until the Sender is closed and nothing is
 // left, or Close ran out of time and nothing is left to give up on.
+//
+// A callback that ends a worker's goroutine with runtime.Goexit (the
+// Metrics, the done function of SendConfirmed, the Logger's handler) ends
+// that worker only: another takes its place.
 func (s *Sender) work() {
-	defer s.wg.Done()
+	returned := false
+	defer func() {
+		if !returned {
+			s.wg.Add(1)
+			go s.work()
+		}
+		s.wg.Done()
+	}()
 	defer s.workers.Enter()()
 	s.mu.Lock()
 	for {
@@ -607,6 +618,7 @@ func (s *Sender) work() {
 		}
 		if s.closed && (s.pending == 0 || s.stopping) {
 			s.mu.Unlock()
+			returned = true
 			return
 		}
 		s.cond.Wait()
@@ -628,9 +640,11 @@ func (s *Sender) failed(d *delivery, attempts int, err error) {
 	if !d.start.IsZero() {
 		took = time.Since(d.start)
 	}
+	// Deferred: done is called also after a callback before it ended the
+	// goroutine.
+	defer s.finish(d, err)
 	s.log("webhook: notification not delivered", d.url, err)
 	s.metric("Metrics.OnFailed", func(m Metrics) { m.OnFailed(attempts, took, err) })
-	s.finish(d, err)
 }
 
 // attempt makes one attempt of the head of a lane, and then either
@@ -679,8 +693,8 @@ func (s *Sender) attempt(l *lane, d *delivery) {
 	s.mu.Unlock()
 
 	if err == nil {
+		defer s.finish(d, nil)
 		s.metric("Metrics.OnDelivered", func(m Metrics) { m.OnDelivered(d.attempts, time.Since(d.start)) })
-		s.finish(d, nil)
 		return
 	}
 	s.failed(d, d.attempts, err)
@@ -714,7 +728,14 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 	if d.token != "" {
 		req.Header.Set("Authorization", "Bearer "+d.token)
 	}
-	resp, err := s.client.Do(req)
+	var resp *http.Response
+	// On a goroutine of its own: a transport of the application that
+	// panics or calls runtime.Goexit fails this attempt, and stops neither
+	// the worker nor the process.
+	if fail := guard.Isolate("SenderConfig.HTTPClient", func() { resp, err = s.client.Do(req) }); fail != nil {
+		s.logger.Report(fail)
+		return true, 0, fmt.Errorf("webhook: the HTTP client did not return normally: %v", fail.Value())
+	}
 	if err != nil {
 		return true, 0, redactError(err, d.url)
 	}
