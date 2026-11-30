@@ -5,6 +5,7 @@ package guard_test
 import (
 	"context"
 	"log/slog"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -26,6 +27,32 @@ func TestTry(t *testing.T) {
 	}
 	if want := "Notify did not return normally: " + guardtest.Value; fail.Error() != want {
 		t.Errorf("Error() = %q, want %q", fail.Error(), want)
+	}
+}
+
+func TestIsolate(t *testing.T) {
+	ran := false
+	if fail := guard.Isolate("Notify", func() { ran = true }); fail != nil || !ran {
+		t.Fatalf("a call that returns: %v, ran %v", fail, ran)
+	}
+	if fail := guard.Isolate("Notify", guardtest.Stop); fail == nil || fail.Value() != guardtest.Value {
+		t.Fatalf("a panic: %v", fail)
+	}
+	fail := guard.Isolate("Notify", runtime.Goexit)
+	if fail == nil || fail.Value() != guard.Goexit {
+		t.Fatalf("runtime.Goexit: %v", fail)
+	}
+	if want := "Notify did not return normally: runtime.Goexit"; fail.Error() != want {
+		t.Errorf("Error() = %q, want %q", fail.Error(), want)
+	}
+	// The caller's goroutine went on to here.
+	h := guardtest.NewHandler()
+	g := guard.NewLogger(h.Logger(), "openadr")
+	if !g.CallIsolated("Metrics.OnResponse", func() {}) || g.CallIsolated("Metrics.OnResponse", runtime.Goexit) {
+		t.Error("CallIsolated reported the wrong outcome")
+	}
+	if entries := h.Entries(); len(entries) != 1 || entries[0].Attrs["callback"] != "Metrics.OnResponse" || entries[0].Attrs["value"] != "runtime.Goexit" {
+		t.Errorf("entries %+v", entries)
 	}
 }
 

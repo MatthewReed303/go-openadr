@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/wire"
 	"github.com/otfabric/go-openadr/internal/wire/codecs"
 )
 
@@ -57,6 +59,126 @@ type Handler struct {
 	// Notify. A handler of the Logger that does not return normally costs
 	// its entry and is reported through the Logger. Nil disables logging.
 	Logger *slog.Logger
+	// Authorize, when set, decides whether a notification is handed to
+	// Notify: see NotificationRequest. It is supplemental: it is asked
+	// after the bearer token was checked and the body decoded, and can
+	// only refuse what the Handler would take. It returns nil to allow,
+	// and an error to refuse: the VTN is answered 403, which tells it not
+	// to send the notification again, or 503 for an error that matches
+	// openadr.ErrUnavailable, after which it does. Its text is not sent.
+	// It runs on the goroutine net/http serves the request on, with the
+	// request's context, and holds that goroutine and its connection. One
+	// that panics refuses with 500, and is logged as Notify is; one that
+	// calls runtime.Goexit ends the goroutine, and net/http closes the
+	// connection without an answer (the VTN sends it again). One that
+	// returns nil after the request's context ended refuses with 503
+	// (ErrDecisionEnded). It decides one notification, and keeps nothing.
+	Authorize func(ctx context.Context, req *NotificationRequest) error
+	// OnNotification receives what became of every request the Handler
+	// answered or did not; see NotificationReport. It runs on a goroutine
+	// of its own while the request's waits for it, after the answer was
+	// written, and must return at once. One that does not return normally
+	// is logged and changes nothing.
+	OnNotification func(NotificationReport)
+}
+
+// NotificationRequest is what Handler.Authorize decides: a description of
+// the request. Changing it changes nothing the Handler does.
+type NotificationRequest struct {
+	// Notification is a copy of the notification, decoded.
+	Notification openadr.Notification
+	// BearerChecked says the request carried Handler.BearerToken: false
+	// when the Handler has none, and so anyone who can reach it is here.
+	BearerChecked bool
+	// RemoteAddr is the network address of the sender, as net/http has
+	// it: an address, not an identity.
+	RemoteAddr string
+	// TLS is the TLS state of the connection, nil without TLS: a client
+	// certificate in it was verified by the http.Server's tls.Config, as
+	// that configuration verifies, and by nothing here.
+	TLS *tls.ConnectionState
+}
+
+// ErrDecisionEnded is the refusal of a notification whose Authorize
+// allowed it after the request's context ended: the Handler answers 503.
+var ErrDecisionEnded = fmt.Errorf("%w: webhook: the decision returned after the request ended", openadr.ErrUnavailable)
+
+// NotificationOutcome is what became of a request to a Handler.
+type NotificationOutcome int
+
+const (
+	// NotificationDelivered: Notify returned nil, 200.
+	NotificationDelivered NotificationOutcome = iota
+	// NotificationFailed: Notify returned an error or did not return
+	// normally, or the Handler cannot decode (no Notify, a Version it does
+	// not have): 500.
+	NotificationFailed
+	// NotificationUnauthorized: 401, the bearer token was missing or
+	// wrong.
+	NotificationUnauthorized
+	// NotificationRefused: Authorize refused (403, or 503 for
+	// openadr.ErrUnavailable), or failed (500).
+	NotificationRefused
+	// NotificationDecisionEnded: Authorize allowed after the request's
+	// context ended: 503.
+	NotificationDecisionEnded
+	// NotificationInvalid: 400 or 413, the body is not a notification or
+	// too long.
+	NotificationInvalid
+	// NotificationVerified: the verification request of a VTN (GET with
+	// an echo) was answered, 200.
+	NotificationVerified
+	// NotificationOther: any other request, refused: 400 for a GET
+	// without an echo, 405 for another method.
+	NotificationOther
+	// NotificationNotAnswered: Notify or Authorize ended the goroutine
+	// (runtime.Goexit); net/http closes the connection. Status is 0.
+	NotificationNotAnswered
+)
+
+func (o NotificationOutcome) String() string {
+	switch o {
+	case NotificationDelivered:
+		return "delivered"
+	case NotificationFailed:
+		return "failed"
+	case NotificationUnauthorized:
+		return "unauthorized"
+	case NotificationRefused:
+		return "refused"
+	case NotificationDecisionEnded:
+		return "decision ended"
+	case NotificationInvalid:
+		return "invalid"
+	case NotificationVerified:
+		return "verified"
+	case NotificationOther:
+		return "other"
+	case NotificationNotAnswered:
+		return "not answered"
+	}
+	return "NotificationOutcome(" + strconv.Itoa(int(o)) + ")"
+}
+
+// NotificationReport is what became of a request, as
+// Handler.OnNotification receives it. Its stage is "answered": the status
+// was written to the http.ResponseWriter, and Delivered means Notify
+// returned nil, not that the application acted on it.
+type NotificationReport struct {
+	Outcome NotificationOutcome
+	// Status is the HTTP status written, 0 for none.
+	Status int
+	// ObjectType and Operation are those of the notification, empty when
+	// none was decoded.
+	ObjectType openadr.ObjectType
+	Operation  openadr.Operation
+	// RemoteAddr is the network address of the sender: an address, not an
+	// identity.
+	RemoteAddr string
+	// Err is the error behind the outcome: that of Notify or Authorize,
+	// ErrDecisionEnded, or why the body is not a notification. Its text
+	// may quote the body: it is for the application's log.
+	Err error
 }
 
 // The messages of the Handler's log entries.
@@ -67,12 +189,71 @@ const (
 
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.OnNotification != nil {
+		rep := &NotificationReport{Outcome: NotificationNotAnswered, RemoteAddr: r.RemoteAddr}
+		sw := &statusWriter{ResponseWriter: w}
+		// Deferred: a request that Notify or Authorize ended is reported
+		// too.
+		defer h.report(rep, sw)
+		w = sw
+		r = r.WithContext(context.WithValue(r.Context(), reportKey{}, rep))
+	}
+	h.serve(w, r)
+}
+
+// statusWriter remembers the status written.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusWriter) WriteHeader(status int) {
+	if s.status == 0 {
+		s.status = status
+	}
+	s.ResponseWriter.WriteHeader(status)
+}
+
+func (s *statusWriter) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+type reportKey struct{}
+
+// outcome records what became of r, when it is reported.
+func outcome(r *http.Request, o NotificationOutcome, err error) {
+	if rep, ok := r.Context().Value(reportKey{}).(*NotificationReport); ok {
+		rep.Outcome, rep.Err = o, err
+	}
+}
+
+// decoded records the notification of r, when it is reported.
+func decoded(r *http.Request, n openadr.Notification) {
+	if rep, ok := r.Context().Value(reportKey{}).(*NotificationReport); ok {
+		rep.ObjectType, rep.Operation = n.ObjectType, n.Operation
+	}
+}
+
+// report calls OnNotification.
+func (h *Handler) report(rep *NotificationReport, sw *statusWriter) {
+	rep.Status = sw.status
+	if sw.status == 0 {
+		rep.Outcome = NotificationNotAnswered
+	}
+	h.logger().CallIsolated("Handler.OnNotification", func() { h.OnNotification(*rep) })
+}
+
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		// The verification request of the VTN. Answering it proves that
 		// this endpoint expects notifications; it gives nothing away.
 		echo := r.URL.Query().Get("echo")
 		if echo == "" || len(echo) > 256 {
+			outcome(r, NotificationOther, nil)
 			h.refused(r, http.StatusBadRequest, "echo parameter missing or longer than 256 bytes", nil)
 			http.Error(w, "an echo parameter is required", http.StatusBadRequest)
 			return
@@ -82,10 +263,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
+		outcome(r, NotificationVerified, nil)
 		_, _ = io.WriteString(w, echo)
 	case http.MethodPost:
 		h.receive(w, r)
 	default:
+		outcome(r, NotificationOther, nil)
 		h.refused(r, http.StatusMethodNotAllowed, "method not allowed", nil)
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
@@ -146,6 +329,7 @@ func (h *Handler) receive(w http.ResponseWriter, r *http.Request) {
 		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 		want, got := sha256.Sum256([]byte(h.BearerToken)), sha256.Sum256([]byte(strings.TrimSpace(token)))
 		if !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
+			outcome(r, NotificationUnauthorized, nil)
 			h.refused(r, http.StatusUnauthorized, "bearer token missing or wrong", nil)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
@@ -159,16 +343,19 @@ func (h *Handler) receive(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			outcome(r, NotificationInvalid, err)
 			h.refused(r, http.StatusRequestEntityTooLarge, "body longer than MaxBodyBytes", nil)
 			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
 			return
 		}
+		outcome(r, NotificationInvalid, err)
 		h.refused(r, http.StatusBadRequest, "body could not be read", err)
 		http.Error(w, "the body could not be read", http.StatusBadRequest)
 		return
 	}
 	codec, err := codecs.For(h.Version)
 	if err != nil {
+		outcome(r, NotificationFailed, err)
 		h.failed(r, "Version not supported", err)
 		http.Error(w, "webhook.Handler.Version: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -176,21 +363,72 @@ func (h *Handler) receive(w http.ResponseWriter, r *http.Request) {
 	n, err := codec.UnmarshalNotification(body)
 	if err != nil {
 		// Sending it again would not help: 4xx tells the VTN so.
+		outcome(r, NotificationInvalid, err)
 		h.refused(r, http.StatusBadRequest, "not a notification", err)
 		http.Error(w, "not a notification: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	decoded(r, n)
 	if h.Notify == nil {
+		outcome(r, NotificationFailed, nil)
 		h.failed(r, "no Notify", nil)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
+	if h.Authorize != nil && !h.authorize(w, r, codec, body, n) {
+		return
+	}
+	// Until it has returned, Notify has not delivered: one that ends the
+	// goroutine leaves the request not answered.
+	outcome(r, NotificationNotAnswered, nil)
 	if err := h.notify(r, n); err != nil {
+		outcome(r, NotificationFailed, err)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
+	outcome(r, NotificationDelivered, nil)
 	w.WriteHeader(http.StatusOK)
 }
+
+// authorize asks Authorize about n, and answers a refusal. It reports
+// whether n goes to Notify.
+func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, codec *wire.Codec, body []byte, n openadr.Notification) bool {
+	req := &NotificationRequest{Notification: n, BearerChecked: h.BearerToken != "", RemoteAddr: r.RemoteAddr, TLS: r.TLS}
+	// A copy, decoded again: what Authorize does to it does not reach
+	// Notify. The body decoded once, so it decodes again.
+	if cp, err := codec.UnmarshalNotification(body); err == nil {
+		req.Notification = cp
+	}
+	outcome(r, NotificationRefused, errDecisionNotReturned)
+	var err error
+	if fail := guard.Try("Authorize", func() { err = h.Authorize(r.Context(), req) }); fail != nil {
+		outcome(r, NotificationRefused, fail)
+		h.logger().Report(fail)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return false
+	}
+	switch {
+	case err != nil:
+		outcome(r, NotificationRefused, err)
+		status := http.StatusForbidden
+		if errors.Is(err, openadr.ErrUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		h.refused(r, status, "refused by Authorize", nil)
+		http.Error(w, http.StatusText(status), status)
+		return false
+	case r.Context().Err() != nil:
+		outcome(r, NotificationDecisionEnded, ErrDecisionEnded)
+		h.refused(r, http.StatusServiceUnavailable, "Authorize returned after the request ended", nil)
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+// errDecisionNotReturned is the error of an Authorize that ended its
+// goroutine.
+var errDecisionNotReturned = errors.New("webhook: Authorize did not return (runtime.Goexit)")
 
 // notify calls Notify, and logs an error it returns. One that does not
 // return normally is an error too: it is reported through the Logger, as

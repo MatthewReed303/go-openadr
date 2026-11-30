@@ -291,9 +291,17 @@ type Config struct {
 	RedeliverEvery  time.Duration  // with Outbox: how often what is left is tried again; a minute
 	Limiter         Limiter        // optional: asked for every request of an identified client
 	NotifyReads     bool           // notify subscribers of READ when an object is read
+
+	Authorizer      Authorizer                  // optional: asked before every operation and notification
+	OnAuthorization func(AuthorizationDecision) // optional, needs Authorizer: every decision
+	OnRequestDone   func(RequestReport)         // optional: what became of every request
 }
 
 func (*Server) Close() error
+func (*Server) MetricsExtensions() MetricsExtensions
+
+type Authorizer func(ctx context.Context, req *AuthorizationRequest) error
+var ErrDecisionEnded error // matches openadr.ErrUnavailable
 
 type Limiter interface {
 	Allow(clientID, op string) (ok bool, retryAfter time.Duration)
@@ -317,6 +325,8 @@ those connections.
 
 - **`Outbox`** makes webhook notifications durable. Each is recorded there before it is handed to the sender and removed when the webhook has confirmed it, or has refused it for good, or when its subscription is gone, or after `NotificationTTL`. What is recorded and not on its way is handed to the sender again when the VTN starts and every `RedeliverEvery`. One callback URL gets one notification at a time, the oldest first, so the order holds across a restart; a webhook that is down holds back its own notifications and no others. Delivery is at least once: a VTN that stops between the webhook's answer and the removal sends that one again. A recorded notification is sent with the bearer token its subscription has for the callback URL at the time it is sent, and is given up, and logged, once the subscription no longer names that URL. An Outbox that also implements `storage.URLOutbox` (`DeliveriesTo`) is asked for the notifications of one URL; otherwise the VTN reads them all and picks them out. `storage.Memory` and `storage.File` are outboxes, and so are the stores of [examples/storage](examples/storage/README.md); `Webhooks` has to be a `ConfirmingSender`, which `*webhook.Sender` is. Notifications by MQTT and over WebSockets are not kept.
 - **`Limiter`** is asked once per request, after the token was checked and the scope found sufficient, with the client ID (empty for a request without a token on a VTN with `AllowAnonymous`) and the operation as the metrics name it. A refusal is answered 429 with a problem object and `Retry-After` in whole seconds, rounded up. `NewRateLimiter` is a token bucket per client ID: `perSecond` on average, `burst` at once; a `perSecond` of 0 or less, or NaN, takes no request, and +Inf takes every request. It guards against a client gone wrong; what arrives without a valid token never reaches it, and is a gateway's to limit.
+- **`Authorizer`** is a supplemental decision point: asked once per operation, after the VTN's own checks (token, scope, `Limiter`, path, body, the object the client may see, the access rules of a write) and before any effect, with the client ID and scopes the `Validator` returned, the operation, the object type and ID, a copy of the object and of the query; and before each notification by webhook, WebSocket or to the MQTT topics of one VEN, with the mechanism, subscription and callback URL or topic. It can only refuse: its error selects the answer ([ERRORS.md](ERRORS.md#in-the-vtn)), a panic refuses with 500, and an allow after `Close` or after the client left refuses with `ErrDecisionEnded` (503). A refused notification is dropped, the subscription kept. The VTN keeps no grant: see [SECURITY.md](SECURITY.md#decision-points) and [LIMITATIONS.md](LIMITATIONS.md#decision-points).
+- **`OnRequestDone`** and **`OnAuthorization`** report every request (`RequestReport`, with a `RequestOutcome` such as `scope`, `hidden` or `refused`) and every decision (`AuthorizationDecision`), joined by the request's `ID`; see [OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts). `MetricsExtensions` says which optional interfaces of `Metrics` the VTN found.
 - **`Limits`** bounds what one client keeps: `Subscriptions` (100 when zero), `VENs`, `Resources` and `Reports` (no limit when zero), and `CallbackURLs`, the distinct callback URLs of one subscription (16 when zero). With an `Outbox`, `Deliveries` (10000 when zero) and `DeliveryBytes` (64 MiB when zero: bodies, callback URLs and tokens) bound the webhook notifications the subscriptions of one client have recorded there and not yet delivered; a notification past either is neither recorded nor sent, and a warning is logged once until one is recorded again. A negative value is no limit. A create past a limit is answered 409 with a problem that names it; the client can delete some and try again. Creates that a limit applies to are serialised, so two of them never both take the last place. The callback URLs of a subscription are verified four at a time, and the first that fails in the order of `objectOperations` is the one reported. OpenADR 3.1.0 sets no such limits: see [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 - **`NotifyReads`** makes a subscription to `READ` mean something: every object that is read, by ID or in a search, is notified of to the subscribers that asked for `READ` of its type and may see it, by webhook and over WebSockets. Not by MQTT, which has no topic for it. It is one notification per object per read, and off by default.
 
@@ -441,8 +451,21 @@ type Handler struct {
 	MaxBodyBytes int64                                              // default 1 MiB
 	Version      openadr.Version                                    // of the VTN: 3.1.0 (default) or 3.0.1
 	Logger       *slog.Logger                                       // what it refuses and fails on; nil: silent
+
+	Authorize      func(ctx context.Context, req *NotificationRequest) error // optional: before Notify
+	OnNotification func(NotificationReport)                                  // optional: every request
 }
+
+var ErrDecisionEnded error // matches openadr.ErrUnavailable
 ```
+
+`Authorize` is asked after the token and the decoding, before `Notify`, with a
+copy of the notification, whether the token was checked, and the remote
+address and TLS state of the connection. An error refuses (403; 503 for one
+that matches `openadr.ErrUnavailable`), a panic refuses with 500, and an allow
+after the request ended refuses with `ErrDecisionEnded` (503). `OnNotification`
+receives a `NotificationReport` for every request, with a
+`NotificationOutcome`; see [OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts).
 
 An `http.Handler` for the callback URL of a subscription. `GET ?echo=` is
 the VTN's verification and is answered without a token. `POST` is a
@@ -719,6 +742,14 @@ give it as `Config.Validator` and as `Config.TokenHandler`. It accepts the
 credentials in the form body or as HTTP Basic authentication, issues opaque
 tokens (one hour by default, `IssuerConfig.TokenTTL`), and narrows the scopes
 to those a request asks for. Tokens do not survive a restart.
+`IssuerConfig.OnToken` receives a `TokenReport` for every request of the
+token endpoint: its `TokenOutcome`, the client ID claimed and whether it
+authenticated, the scopes issued; never the secret or the token.
+
+A `Validator` is a delegated decision point: the VTN takes the identity it
+returns as proven. One that panics is answered 500, and one that accepts
+after the request's context ended is answered 503 and has no effect; see
+[SECURITY.md](SECURITY.md#decision-points).
 
 `JWTValidator` validates JSON Web Tokens signed by an identity provider:
 

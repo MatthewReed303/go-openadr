@@ -59,6 +59,10 @@ type options struct {
 	// limiter and reads are given to the VTN as they are.
 	limiter server.Limiter
 	reads   bool
+	// authorizer and its observers are given to the VTN as they are.
+	authorizer      server.Authorizer
+	onAuthorization func(server.AuthorizationDecision)
+	onRequestDone   func(server.RequestReport)
 }
 
 // stack is a running VTN with clients for one Business Logic client
@@ -108,6 +112,7 @@ func start(t testing.TB, o options) *stack {
 		AllowAnonymous: o.anonymous, ResourceGroups: o.groups, WebSocket: o.websocket, DisableCompression: o.noCompression,
 		Metrics: o.metrics, Limiter: o.limiter, NotifyReads: o.reads,
 		RedeliverEvery: o.redeliver, NotificationTTL: o.ttl,
+		Authorizer: o.authorizer, OnAuthorization: o.onAuthorization, OnRequestDone: o.onRequestDone,
 	}
 	if o.jwt {
 		s.idp = newIdentityProvider(t)

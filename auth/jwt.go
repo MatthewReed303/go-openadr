@@ -26,6 +26,7 @@ import (
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
+	"github.com/otfabric/go-openadr/internal/guard"
 )
 
 // JWTConfig configures a JWTValidator.
@@ -407,31 +408,47 @@ func (v *JWTValidator) keysFor(ctx context.Context, kid string) ([]any, error) {
 }
 
 // refresh fetches the key set once and closes done when it is had or the
-// fetch failed.
+// fetch failed. A fetch through an HTTPClient that panics has failed; one
+// that ends the goroutine (runtime.Goexit) has failed too, and the next
+// unknown key fetches again after the interval.
 func (v *JWTValidator) refresh(ctx context.Context, done chan struct{}) {
+	var fetched map[string]any
+	err := errFetchNotReturned
+	defer func() {
+		// The clock is the application's (JWTConfig.Now): read on a
+		// goroutine of its own, so that one that does not return normally
+		// cannot keep the fetch from ending.
+		now := time.Now()
+		_ = guard.Isolate("JWTConfig.Now", func() { now = v.cfg.Now() })
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if err != nil {
+			// Keep verifying with what is known; the provider may be back
+			// by the time a new key is really needed.
+			if v.fetched == nil {
+				v.fetchErr = err
+			}
+		} else {
+			v.fetched, v.fetchErr = fetched, nil
+		}
+		v.lastFetch = now
+		v.fetching = nil
+		close(done)
+	}()
 	timeout := v.cfg.HTTPClient.Timeout
 	if timeout <= 0 {
 		timeout = defaultFetchTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
-	fetched, err := v.fetch(ctx)
-	cancel()
-
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if err != nil {
-		// Keep verifying with what is known; the provider may be back by
-		// the time a new key is really needed.
-		if v.fetched == nil {
-			v.fetchErr = err
-		}
-	} else {
-		v.fetched, v.fetchErr = fetched, nil
+	defer cancel()
+	if fail := guard.Try("JWTConfig.HTTPClient", func() { fetched, err = v.fetch(ctx) }); fail != nil {
+		fetched, err = nil, fail
 	}
-	v.lastFetch = v.cfg.Now()
-	v.fetching = nil
-	close(done)
 }
+
+// errFetchNotReturned is the error of a fetch of the key set that ended
+// its goroutine.
+var errFetchNotReturned = errors.New("auth: fetching the key set did not return")
 
 // fetch reads the key set. Keys it cannot use are skipped: a provider may
 // publish keys for purposes other than signing tokens.

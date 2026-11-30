@@ -226,6 +226,11 @@ type Publisher struct {
 	// for. A Close on one of them does not wait. A pointer, as running.
 	waitedFor *goid.Set
 
+	// current is the message being published, which a run that takes over
+	// from one a callback ended publishes first. Only the run goroutine
+	// uses it.
+	current *message
+
 	mu     sync.Mutex
 	closed bool
 }
@@ -336,9 +341,25 @@ func metric(log guard.Logger, m Metrics, callback string, f func(Metrics)) {
 	}
 }
 
+// run publishes what is queued until the Publisher is closed. A callback
+// that ends its goroutine with runtime.Goexit (the Metrics, the Logger's
+// handler) ends the connection it was on, and a new goroutine takes over
+// with the message that was being published.
 func (p *Publisher) run() {
-	defer close(p.done)
-	defer p.running.cancel()
+	normal := false
+	defer func() {
+		if !normal {
+			go p.run()
+			return
+		}
+		p.running.cancel()
+		close(p.done)
+	}()
+	p.publishAll()
+	normal = true
+}
+
+func (p *Publisher) publishAll() {
 	defer p.waitedFor.Enter()()
 	o := p.cfg.options()
 	o.OnLateAck = lateAck(p.log, p.cfg.Metrics, p.waitedFor.Enter)
@@ -352,7 +373,15 @@ func (p *Publisher) run() {
 	// it: a broker that accepts every connection and drops it at the first
 	// PUBLISH is not dialled again at once, and for ever.
 	wait := p.cfg.firstWait()
-	for m := range p.queue {
+	for {
+		if p.current == nil {
+			m, ok := <-p.queue
+			if !ok {
+				return
+			}
+			p.current = &m
+		}
+		m := *p.current
 		// Until the broker has it: a message that failed is sent again on
 		// the next connection, before anything that came after it.
 		for {
@@ -392,6 +421,7 @@ func (p *Publisher) run() {
 			}
 			wait = nextWait(wait)
 		}
+		p.current = nil
 	}
 }
 
@@ -576,8 +606,56 @@ func (s *Subscriber) warn(msg string, attrs ...any) {
 	s.log.Warn(msg, attrs...)
 }
 
+// deliver hands n to OnReceived and Notify. What does not return normally
+// is reported once calling is released, which it is also when a callback
+// ends the goroutine (runtime.Goexit): the reader of the connection, which
+// then ends the connection, and the Subscriber connects again.
+func (s *Subscriber) deliver(ctx context.Context, topic string, n openadr.Notification) {
+	var received, notified *guard.Failure
+	defer func() {
+		s.log.Report(received)
+		s.log.Report(notified)
+	}()
+	s.calling.Lock()
+	defer s.calling.Unlock()
+	if s.stopped() {
+		return
+	}
+	s.notifying.Store(goid.ID())
+	defer s.notifying.Store(0)
+	if s.cfg.Metrics != nil {
+		received = guard.Try("Metrics.OnReceived", s.cfg.Metrics.OnReceived)
+	}
+	// Not after a Close that came meanwhile, from OnReceived for one.
+	if !s.stopped() {
+		notified = guard.Try("Notify", func() { s.cfg.Notify(ctx, topic, n) })
+	}
+}
+
+// run runs the Subscriber until it is closed. A callback that ends its
+// goroutine with runtime.Goexit (the Metrics, the Logger's handler) ends
+// the connection it was on, and a new goroutine takes over.
 func (s *Subscriber) run() {
-	defer close(s.done)
+	normal := false
+	defer func() {
+		if normal {
+			close(s.done)
+			return
+		}
+		s.mu.Lock()
+		select {
+		case <-s.connected:
+			s.connected = make(chan struct{})
+		default:
+		}
+		s.mu.Unlock()
+		go s.run()
+	}()
+	s.loop()
+	normal = true
+}
+
+func (s *Subscriber) loop() {
 	s.runner.Store(goid.ID())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -594,25 +672,7 @@ func (s *Subscriber) run() {
 			s.warn("mqtt: a message that is not a notification", slog.String("topic", clip(topic)), slog.String("error", clip(err.Error())))
 			return
 		}
-		// What does not return normally is reported once calling is
-		// released.
-		var received, notified *guard.Failure
-		s.calling.Lock()
-		if !s.stopped() {
-			s.notifying.Store(goid.ID())
-			if s.cfg.Metrics != nil {
-				received = guard.Try("Metrics.OnReceived", s.cfg.Metrics.OnReceived)
-			}
-			// Not after a Close that came meanwhile, from OnReceived for
-			// one.
-			if !s.stopped() {
-				notified = guard.Try("Notify", func() { s.cfg.Notify(ctx, topic, n) })
-			}
-			s.notifying.Store(0)
-		}
-		s.calling.Unlock()
-		s.log.Report(received)
-		s.log.Report(notified)
+		s.deliver(ctx, topic, n)
 	}
 	// wait is the pause after a session that was lost: a broker that
 	// accepts every connection and subscription and drops it at once is
@@ -647,6 +707,13 @@ func (s *Subscriber) run() {
 // session runs a subscribed connection until it is lost or the subscriber
 // stops, and returns how long it lasted.
 func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
+	ended := false
+	defer func() {
+		if !ended {
+			// A callback ended the goroutine: so ends the connection.
+			_ = conn.Close()
+		}
+	}()
 	// Reported before Ready returns: whoever was told the subscriber
 	// is connected finds it in the metrics.
 	metric(s.log, s.cfg.Metrics, "Metrics.OnConnected", Metrics.OnConnected)
@@ -667,5 +734,6 @@ func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
 	s.mu.Lock()
 	s.connected = make(chan struct{})
 	s.mu.Unlock()
+	ended = true
 	return time.Since(began)
 }

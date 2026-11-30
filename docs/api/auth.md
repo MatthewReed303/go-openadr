@@ -79,11 +79,14 @@ type Identity struct {
 	// ClientID is the OAuth2 client identifier. The VTN writes it into the
 	// objects a VEN creates and uses it to decide what a VEN may see.
 	ClientID string
-	Scopes   []string
+	// Scopes are the OAuth2 scopes of the token: they decide which
+	// operations the client may ask for, and read_all makes it Business
+	// Logic.
+	Scopes []string
 }
 ```
 
-Identity is the client a bearer token belongs to.
+Identity is the client a bearer token belongs to: a validated credential, as far as the Validator that returned it validates. The VTN believes it entirely.
 
 #### func (Identity) Allows
 
@@ -154,6 +157,11 @@ type IssuerConfig struct {
 	TokenTTL time.Duration
 	// Now replaces the clock, for tests.
 	Now func() time.Time
+	// OnToken receives what became of every request of the token endpoint;
+	// see TokenReport. It runs on a goroutine of its own while the
+	// request's waits for it, after the answer was written, and must
+	// return at once. One that does not return normally changes nothing.
+	OnToken func(TokenReport)
 }
 ```
 
@@ -249,6 +257,59 @@ func (v *JWTValidator) Validate(ctx context.Context, token string) (Identity, er
 
 Validate implements Validator. Every way a token can be wrong is ErrInvalidToken; an error that is not means the key set could not be had.
 
+### type TokenOutcome
+
+```go
+type TokenOutcome int
+```
+
+TokenOutcome is what became of a request of the token endpoint.
+
+```go
+const (
+	// TokenIssued: a token was issued, 200.
+	TokenIssued TokenOutcome = iota
+	// TokenInvalidClient: 401, an unknown client or a wrong secret.
+	TokenInvalidClient
+	// TokenInvalidScope: 400, a scope the client does not have.
+	TokenInvalidScope
+	// TokenInvalidRequest: 400 or 405, a request that is not a token
+	// request: another method, a body that is not a form, no grant_type.
+	TokenInvalidRequest
+	// TokenUnsupportedGrant: 400, a grant other than client_credentials.
+	TokenUnsupportedGrant
+)
+```
+
+#### func (TokenOutcome) String
+
+```go
+func (o TokenOutcome) String() string
+```
+
+### type TokenReport
+
+```go
+type TokenReport struct {
+	Outcome TokenOutcome
+	Status  int
+	// ClientID is the client: authenticated by its secret when the token
+	// was issued or its scope refused, and as the request claimed it
+	// otherwise; empty when the request named none. The secret is never
+	// in a report.
+	ClientID string
+	// Authenticated says the client's secret was checked and right.
+	Authenticated bool
+	// Scopes are the scopes of the token issued.
+	Scopes []string
+	// RemoteAddr is the network address of the client: an address, not
+	// an identity.
+	RemoteAddr string
+}
+```
+
+TokenReport is what became of a request of the token endpoint, as IssuerConfig.OnToken receives it. Its stage is "answered": the answer was written to the http.ResponseWriter.
+
 ### type Validator
 
 ```go
@@ -258,6 +319,8 @@ type Validator interface {
 ```
 
 Validator resolves a bearer token to the identity it was issued to. Implementations must be safe for concurrent use.
+
+A VTN's Validator is a delegated decision point: the VTN hands it the authentication of every request that carries a token, and trusts the client ID and scopes it returns completely. An implementation must check that the token is genuine (signature or lookup), unexpired, and meant for this VTN (audience), and return the client ID and scopes the identity provider granted. It is called on the goroutine of the request, with the request's context, before anything else of the request is done. An error refuses: ErrInvalidToken with 401, any other error with 500 (503 when it is the context's). One that panics refuses with 500 and is logged; one that calls runtime.Goexit ends the request's goroutine, and net/http closes the connection without an answer. One that returns an identity after the request's context ended refuses with 503: the client is gone, and nothing is done on its behalf.
 
 ### type ValidatorFunc
 

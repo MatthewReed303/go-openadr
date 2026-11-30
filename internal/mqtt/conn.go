@@ -263,7 +263,24 @@ func (c *Conn) write(p Packet) error {
 	return err
 }
 
+// read reads the connection until it ends. A callback that ends the
+// goroutine (OnMessage or OnLateAck calling runtime.Goexit) ends the
+// connection with it.
 func (c *Conn) read() {
+	ended := false
+	defer func() {
+		if !ended {
+			c.shut(errCallbackEnded)
+		}
+	}()
+	c.readLoop()
+	ended = true
+}
+
+// errCallbackEnded is why a connection ended whose reader a callback ended.
+var errCallbackEnded = errors.New("mqtt: connection closed: a callback did not return (runtime.Goexit)")
+
+func (c *Conn) readLoop() {
 	for {
 		p, err := ReadPacket(c.conn)
 		if err != nil {

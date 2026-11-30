@@ -98,6 +98,10 @@ type Publisher struct {
 	// that reads a connection while it is in OnLateAck, which run may wait
 	// for. A Close on one of them does not wait. A pointer, as running.
 
+	// current is the message being published, which a run that takes over
+	// from one a callback ended publishes first. Only the run goroutine
+	// uses it.
+
 }
 ```
 

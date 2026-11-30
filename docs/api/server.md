@@ -41,7 +41,115 @@ const (
 
 Reasons a WebSocket ends, as SocketMetrics names them.
 
+## Variables
+
+```go
+var ErrDecisionEnded = fmt.Errorf("%w: server: the decision returned after the request or the server ended", openadr.ErrUnavailable)
+```
+
+ErrDecisionEnded is the refusal of an operation whose Authorizer allowed it after Close was called or after the request's context ended, or whose Validator accepted its token after that context ended. It matches openadr.ErrUnavailable: the VTN answers 503.
+
 ## Types
+
+### type AuthorizationDecision
+
+```go
+type AuthorizationDecision struct {
+	// ID is the ID of the request, the key that joins the decision to its
+	// RequestReport.
+	ID uint64
+	// ClientID, Anonymous, RemoteAddr, Operation, ObjectType, ObjectID and
+	// Notification are those of the AuthorizationRequest.
+	ClientID     string
+	Anonymous    bool
+	RemoteAddr   string
+	Operation    string
+	ObjectType   openadr.ObjectType
+	ObjectID     string
+	Notification *NotificationDecision
+	// Outcome is the decision, and Status the HTTP status the VTN answers
+	// a refusal with: 0 when allowed, for a notification, and for a
+	// decision that called runtime.Goexit, which is not answered.
+	Outcome DecisionOutcome
+	Status  int
+	// Err is the error of a refusal: the Authorizer's, ErrDecisionEnded,
+	// or the failure of one that did not return normally. Its text is for
+	// the application's log, never sent to the client.
+	Err error
+	// Duration is how long the Authorizer took.
+	Duration time.Duration
+}
+```
+
+AuthorizationDecision is a decision of the Authorizer, as Config.OnAuthorization receives it. Its stage is "decided": an allowed operation may still be refused by the VTN when it stores it, or fail; a notification allowed is not one delivered.
+
+### type AuthorizationRequest
+
+```go
+type AuthorizationRequest struct {
+	// ID identifies the request among those the VTN took since New, from
+	// 1: the ID of its RequestReport. For a notification it is the ID of
+	// the request that changed the object.
+	ID uint64
+	// ClientID and Scopes are what the Validator returned for the bearer
+	// token: a validated credential, as far as the Validator validates.
+	// For a notification ClientID is that of the token that created the
+	// subscription, and Scopes is nil. ClientID is empty and Anonymous
+	// set for a request without a token, on a VTN with AllowAnonymous.
+	ClientID  string
+	Scopes    []string
+	Anonymous bool
+	// BusinessLogic says the client reads every object (scope read_all):
+	// for a notification, the client did when it subscribed.
+	BusinessLogic bool
+	// RemoteAddr is the network address of the client, as net/http has
+	// it: an address, not an identity. Empty for a notification.
+	RemoteAddr string
+	// Operation names the operation as Metrics does, such as
+	// "PUT /events/{id}"; empty for a notification.
+	Operation string
+	// ObjectType is the kind of object the operation or notification is
+	// about, and ObjectID the ID of the object in the path of the request,
+	// or of the object of a notification. ObjectType is empty for
+	// GET /notifiers, GET /notifiers/ws and the MQTT topic operations,
+	// whose ObjectID is the program or ven in their path.
+	ObjectType openadr.ObjectType
+	ObjectID   string
+	// Object is a copy of the object: for a create or an update, as the
+	// VTN would store it, with the client ID and the targets its access
+	// rules give it and without the metadata of a create; for a read or a
+	// delete by ID, as the client may see it; for a notification, as it
+	// would be sent. Nil for a search and the operations without an
+	// object. Its type is that of the package openadr, such as
+	// openadr.Event, or for a subscription openadr.Subscription.
+	Object any
+	// Query is a copy of the query of the request.
+	Query url.Values
+	// Notification describes the notification asked about, nil for a
+	// request.
+	Notification *NotificationDecision
+}
+```
+
+AuthorizationRequest is what an Authorizer decides: a description of the operation. Changing it changes nothing the VTN does.
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, req *AuthorizationRequest) error
+```
+
+Authorizer decides whether the VTN carries out an operation of a client: set it as Config.Authorizer. It returns nil to allow the operation, and an error to refuse it.
+
+It is supplemental: the VTN asks it after its own checks, which it answers without asking (a bearer token the Validator accepted, the scope of the operation, the Limiter, a path and query that are valid, an object the client may see, a body that decodes and validates, and the access rules of the VTN for a create or an update: a VEN writes only its own objects, with the client ID and targets the VTN gives them), and before any effect: the store, the verification of a callback URL, a notification, the answer. It can only refuse what the VTN would do; it cannot widen it. A create, update or delete is checked again by the VTN when it is stored, under its lock, as without an Authorizer.
+
+The error selects the answer, a Problem as the specification has it: openadr.ErrBadRequest, openadr.ErrInvalid or an \*openadr.ValidationError 400 (the field and reason of a ValidationError are the detail), openadr.ErrUnauthorized 401, openadr.ErrNotFound 404 (to hide that the object exists), openadr.ErrConflict 409, openadr.ErrTooManyRequests 429, openadr.ErrServer 500, openadr.ErrUnavailable 503, and any other error 403. Its text is not sent to the client.
+
+It is asked once for each operation, on the goroutine net/http serves the request on, with the request's context: no deadline but what the http.Server sets, cancelled when the client goes away. While it runs the request holds its goroutine and its connection, and no lock of the VTN. It is also asked before each notification the VTN would send to a subscription by webhook or WebSocket, and before each message to the MQTT topics of one VEN (AuthorizationRequest.Notification), on the goroutine of the request that changed the object, with that request's context without its cancellation: a refusal drops that notification and keeps the subscription. A notification the Outbox records is not asked about again when it is sent again.
+
+A decision is for one operation, or one notification; the VTN keeps no grant. To end what a client may do, refuse its requests here and revoke its token; a WebSocket stays open until the client or Close ends it (its notifications are still asked about), and a subscription until it is deleted.
+
+A decision that panics refuses with 500; one that calls runtime.Goexit ends the request's goroutine, and net/http closes the connection without an answer. A decision that returns nil after Close was called, or after the context it was given ended, refuses with ErrDecisionEnded (503): the VTN cannot take a decision back earlier, since it cannot stop the function. One that calls Close itself and allows has refused the same way. Each decision, whatever its outcome, is reported to Config.OnAuthorization.
 
 ### type Config
 
@@ -143,6 +251,21 @@ type Config struct {
 	Limits Limits
 	// Now replaces the clock, for tests.
 	Now func() time.Time
+	// Authorizer, when set, is asked before every operation of a client
+	// and every notification, after the checks of the VTN itself, and can
+	// refuse them: see Authorizer. Nil asks nothing.
+	Authorizer Authorizer
+	// OnAuthorization receives every decision of the Authorizer; see
+	// AuthorizationDecision. It runs on a goroutine of its own while the
+	// goroutine that asked waits for it, and must return at once. One that
+	// does not return normally is logged and changes nothing. It needs an
+	// Authorizer: New fails without one.
+	OnAuthorization func(AuthorizationDecision)
+	// OnRequestDone receives what became of every request, once it has
+	// been answered or has ended without an answer; see RequestReport. It
+	// runs as OnAuthorization does, after the answer was written and before
+	// ServeHTTP returns.
+	OnRequestDone func(RequestReport)
 }
 ```
 
@@ -164,6 +287,34 @@ type ConfirmingSender interface {
 
 ConfirmingSender is a WebhookSender that says what became of a notification, which is what it takes to keep notifications until they are delivered (Config.Outbox). \*webhook.Sender implements it.
 
+### type DecisionOutcome
+
+```go
+type DecisionOutcome int
+```
+
+DecisionOutcome is how an Authorizer decided.
+
+```go
+const (
+	// DecisionAllowed: the Authorizer returned nil in time.
+	DecisionAllowed DecisionOutcome = iota
+	// DecisionRefused: it returned an error.
+	DecisionRefused
+	// DecisionFailed: it panicked or called runtime.Goexit.
+	DecisionFailed
+	// DecisionEnded: it returned nil after Close was called or the
+	// context of the decision ended; refused with ErrDecisionEnded.
+	DecisionEnded
+)
+```
+
+#### func (DecisionOutcome) String
+
+```go
+func (o DecisionOutcome) String() string
+```
+
 ### type Limiter
 
 ```go
@@ -179,7 +330,7 @@ type Limiter interface {
 
 Limiter decides whether a VTN takes a request now. It is asked once for every request of a client the VTN has identified and found entitled to the operation: a request without a valid token, or without the scope, is refused before, and costs a Limiter nothing.
 
-Implementations must be safe for concurrent use, and must not block: a request that has to wait is refused, with the time to wait.
+Implementations must be safe for concurrent use, and must not block: a request that has to wait is refused, with the time to wait. Allow runs on the goroutine of the request. One that panics refuses the request with 500, and is logged; one that calls runtime.Goexit ends the request's goroutine, and net/http closes the connection without an answer.
 
 ### type Limits
 
@@ -237,7 +388,8 @@ MQTTConfig is the MQTT binding of a VTN's notifications.
 
 ```go
 type MQTTPublisher interface {
-	// Publish sends a message in the background and returns at once.
+	// Publish sends a message in the background and returns at once. It is
+	// called as WebhookSender.Send is.
 	Publish(topic string, body []byte)
 }
 ```
@@ -257,13 +409,46 @@ type Metrics interface {
 }
 ```
 
-Metrics receives a callback for every request a VTN serves. The callbacks run on the goroutine of the request, without a lock of the VTN held, and must not block: count, observe, return. Implementations must be safe for concurrent use. A callback that does not return normally is logged (see Config.Logger), and the request goes on as if it had returned.
+Metrics receives a callback for every request a VTN serves. The callbacks run on a goroutine of their own while the goroutine of the request waits for them, without a lock of the VTN held, and must not block: count, observe, return. Implementations must be safe for concurrent use. A callback that does not return normally, by a panic or runtime.Goexit, is logged (see Config.Logger), and the request goes on as if it had returned.
+
+The optional extensions below are found by type assertion: a wrapper of a Metrics must implement and forward them itself, and Server.MetricsExtensions says which were found.
 
 op names the operation by method and path as the specification writes it, such as "GET /events" or "PUT /programs/{id}". A request that is not an operation of the VTN (an unknown path, a method the path does not have) is "other". The set of values is small and fixed, so op is fit to be a label; the path of the request, with its IDs, would not be.
 
 A value that also implements NotificationMetrics or SocketMetrics is told of those too.
 
 Where a client can see an effect, the callback for it comes first: the opening of a WebSocket (OnResponse and OnSocketOpened) is reported before the handshake is answered, and a notification before it is handed to the sender, the broker or the WebSocket. A reading of the metrics taken after such an effect was observed includes it. An ordinary response is reported when the handler has written it, which its client may see a moment earlier.
+
+### type MetricsExtensions
+
+```go
+type MetricsExtensions struct {
+	Notification bool // NotificationMetrics
+	Socket       bool // SocketMetrics
+}
+```
+
+MetricsExtensions are the optional interfaces of Metrics that the VTN found on Config.Metrics, by type assertion, at New.
+
+### type NotificationDecision
+
+```go
+type NotificationDecision struct {
+	// Operation is what happened to the object.
+	Operation openadr.Operation
+	// Mechanism is MechanismWebhook, MechanismWebSocket or MechanismMQTT.
+	Mechanism string
+	// SubscriptionID is the subscription notified by webhook or
+	// WebSocket, CallbackURL the webhook's URL. Topic is the MQTT topic of
+	// a ven, and VENID that ven; the client is the ven's.
+	SubscriptionID string
+	CallbackURL    string
+	Topic          string
+	VENID          string
+}
+```
+
+NotificationDecision is the notification an AuthorizationRequest is about.
 
 ### type NotificationMetrics
 
@@ -277,7 +462,7 @@ type NotificationMetrics interface {
 }
 ```
 
-NotificationMetrics is an optional extension of Metrics. Its callback runs on the goroutine of the request that changed the object, without a lock of the VTN held, as those of Metrics do.
+NotificationMetrics is an optional extension of Metrics. Its callback runs for the request that changed the object, without a lock of the VTN held, as those of Metrics do.
 
 ### type RateLimiter
 
@@ -308,6 +493,90 @@ func (l *RateLimiter) Allow(clientID, _ string) (bool, time.Duration)
 
 Allow implements Limiter.
 
+### type RequestOutcome
+
+```go
+type RequestOutcome int
+```
+
+RequestOutcome is what became of a request, as a RequestReport says.
+
+```go
+const (
+	// OutcomeAnswered: the operation was carried out, or refused by its
+	// own checks (a body that is not valid, an object that does not
+	// exist), and answered with Status.
+	OutcomeAnswered RequestOutcome = iota
+	// OutcomeNotAnswered: nothing was written, because what the VTN called
+	// (a handler of the store, a callback) panicked or called
+	// runtime.Goexit; net/http closes the connection. Status is 0.
+	OutcomeNotAnswered
+	// OutcomeUnauthenticated: 401, no bearer token where one is needed,
+	// or one the Validator refused (auth.ErrInvalidToken).
+	OutcomeUnauthenticated
+	// OutcomeValidatorFailed: the Validator failed otherwise, returned an
+	// identity without a client ID, or did not return normally: 500, or
+	// no answer for one that called runtime.Goexit.
+	OutcomeValidatorFailed
+	// OutcomeScope: 403, the token lacks the scope of the operation.
+	OutcomeScope
+	// OutcomeLimited: 429, the Limiter refused the request; 500 for a
+	// Limiter that panicked.
+	OutcomeLimited
+	// OutcomeForbidden: 403 by the access rules of the VTN, such as a
+	// BL_VEN_REQUEST of a VEN.
+	OutcomeForbidden
+	// OutcomeHidden: answered as if the object did not exist (404, or 409
+	// for the ven of a resource) because it belongs to another client or
+	// has targets the client was not granted.
+	OutcomeHidden
+	// OutcomeRefused: the Authorizer refused, or failed.
+	OutcomeRefused
+	// OutcomeDecisionEnded: 503, the Authorizer or the Validator allowed
+	// after the request's context ended, or the Authorizer after Close.
+	OutcomeDecisionEnded
+)
+```
+
+#### func (RequestOutcome) String
+
+```go
+func (o RequestOutcome) String() string
+```
+
+### type RequestReport
+
+```go
+type RequestReport struct {
+	// ID identifies the request among those the VTN took since New, from
+	// 1. It is the ID of the AuthorizationRequest and AuthorizationDecision
+	// of the request, and of its notifications. It is not a label.
+	ID uint64
+	// ClientID is the client the Validator named for the token: empty
+	// before the token was validated, when it was refused, and for a
+	// request without a token, which Anonymous marks on a VTN with
+	// AllowAnonymous.
+	ClientID  string
+	Anonymous bool
+	// RemoteAddr is the network address of the client, as net/http has
+	// it: an address, not an identity.
+	RemoteAddr string
+	// Operation names the operation as Metrics does.
+	Operation string
+	// Status is the HTTP status written, 0 for none.
+	Status  int
+	Outcome RequestOutcome
+	// Err is the error behind the outcome, when there is one: that of the
+	// Validator, the Limiter or the Authorizer, ErrDecisionEnded, or the
+	// error the VTN answered. Its text is for the application's log.
+	Err error
+	// Duration is how long the request took to be answered.
+	Duration time.Duration
+}
+```
+
+RequestReport is what became of a request, as Config.OnRequestDone receives it. Its stage is "answered": the status was written to the http.ResponseWriter, which says nothing of whether the client received it; for a WebSocket, that the connection was handed over (101).
+
 ### type Server
 
 ```go
@@ -321,6 +590,12 @@ type Server struct {
 	// writing is held while an object is created, replaced or deleted
 	// through kind, from the first look at the store to the write, and is
 	// taken before creating.
+
+	// tracking says requests are recorded while they are served, for
+	// their RequestReport and the IDs of their decisions; requests counts
+	// them.
+
+	// closed is set by Close: a decision that allows after it refuses.
 
 }
 ```
@@ -343,6 +618,14 @@ func (s *Server) Close() error
 
 Close ends what the Server has running of its own: the WebSockets of its clients, which the HTTP server that serves it does not close when it shuts down, because those connections are no longer its own, and the sending again of recorded notifications (Config.Outbox). New WebSockets are refused after. A Server with neither has nothing to close. Close may be called more than once and from several goroutines at the same time; each call returns when both have ended. It must not be called from a callback of SocketMetrics, nor from the Outbox, the Store, the sender or Now as the VTN calls them for an Outbox: those may run on the goroutines Close waits for.
 
+#### func (Server) MetricsExtensions
+
+```go
+func (s *Server) MetricsExtensions() MetricsExtensions
+```
+
+MetricsExtensions returns which optional interfaces of Metrics the Config.Metrics of s implements, and so which of their methods the VTN calls. A wrapper of a Metrics must implement (and forward) them itself: a struct that embeds the Metrics interface implements none of them.
+
 #### func (Server) ServeHTTP
 
 ```go
@@ -362,7 +645,7 @@ type SocketMetrics interface {
 }
 ```
 
-SocketMetrics is an optional extension of Metrics, for a VTN with Config.WebSocket. Its callbacks run on the goroutine of the request that opened the WebSocket, without a lock of the VTN held, as those of Metrics do.
+SocketMetrics is an optional extension of Metrics, for a VTN with Config.WebSocket. Its callbacks run for the request that opened the WebSocket, without a lock of the VTN held, as those of Metrics do.
 
 ### type WebSocketConfig
 
@@ -389,13 +672,21 @@ A WebSocket is not a queue. What happens while a client is not connected it is n
 ```go
 type WebhookSender interface {
 	// Verify checks, before a subscription is accepted, that a callback
-	// URL may be used and that a webhook answers there. Its error is shown
-	// to the client that named the URL. It is called on a goroutine of the
-	// VTN; one that does not return normally is logged (see Config.Logger)
-	// and the URL is refused as one that "could not be verified".
+	// URL may be used and that a webhook answers there: a delegated
+	// decision point, which must refuse a URL the VTN must not send to
+	// (webhook.Sender refuses what is not https or not public). Its error
+	// is shown to the client that named the URL. It is called on a
+	// goroutine of the VTN, with the request's context; one that does not
+	// return normally (a panic, runtime.Goexit) is logged (see
+	// Config.Logger) and the URL is refused as one that "could not be
+	// verified". A subscription whose client went away before every URL
+	// was verified is not stored.
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
-	// bearerToken is empty when the subscription has none.
+	// bearerToken is empty when the subscription has none. It is called on
+	// a goroutine of its own while the request that changed the object
+	// waits for it; one that does not return normally is logged and costs
+	// that notification only.
 	Send(callbackURL, bearerToken string, body []byte)
 }
 ```

@@ -8,6 +8,14 @@ import "github.com/otfabric/go-openadr/notification/webhook"
 
 Package webhook is the webhook binding of OpenADR 3 notifications, for both sides: Sender delivers a VTN's notifications to the callback URLs of its subscriptions, and Handler receives them in a client.
 
+## Variables
+
+```go
+var ErrDecisionEnded = fmt.Errorf("%w: webhook: the decision returned after the request ended", openadr.ErrUnavailable)
+```
+
+ErrDecisionEnded is the refusal of a notification whose Authorize allowed it after the request's context ended: the Handler answers 503.
+
 ## Types
 
 ### type Handler
@@ -33,6 +41,27 @@ type Handler struct {
 	// Notify. A handler of the Logger that does not return normally costs
 	// its entry and is reported through the Logger. Nil disables logging.
 	Logger *slog.Logger
+	// Authorize, when set, decides whether a notification is handed to
+	// Notify: see NotificationRequest. It is supplemental: it is asked
+	// after the bearer token was checked and the body decoded, and can
+	// only refuse what the Handler would take. It returns nil to allow,
+	// and an error to refuse: the VTN is answered 403, which tells it not
+	// to send the notification again, or 503 for an error that matches
+	// openadr.ErrUnavailable, after which it does. Its text is not sent.
+	// It runs on the goroutine net/http serves the request on, with the
+	// request's context, and holds that goroutine and its connection. One
+	// that panics refuses with 500, and is logged as Notify is; one that
+	// calls runtime.Goexit ends the goroutine, and net/http closes the
+	// connection without an answer (the VTN sends it again). One that
+	// returns nil after the request's context ended refuses with 503
+	// (ErrDecisionEnded). It decides one notification, and keeps nothing.
+	Authorize func(ctx context.Context, req *NotificationRequest) error
+	// OnNotification receives what became of every request the Handler
+	// answered or did not; see NotificationReport. It runs on a goroutine
+	// of its own while the request's waits for it, after the answer was
+	// written, and must return at once. One that does not return normally
+	// is logged and changes nothing.
+	OnNotification func(NotificationReport)
 }
 ```
 
@@ -70,6 +99,96 @@ type Metrics interface {
 Metrics receives a callback for what becomes of each notification given to a Sender: exactly one of the three. The callbacks run on the Sender's goroutines, or for OnDropped on the caller's, without a lock of the Sender held, and must not block. Implementations must be safe for concurrent use.
 
 A callback that does not return normally is logged at error level, as "webhook: callback did not return normally" with the fields callback, value and stack, and the Sender goes on as if it had returned. So are the done function of SendConfirmed and the handler of the Logger, which loses that entry.
+
+### type NotificationOutcome
+
+```go
+type NotificationOutcome int
+```
+
+NotificationOutcome is what became of a request to a Handler.
+
+```go
+const (
+	// NotificationDelivered: Notify returned nil, 200.
+	NotificationDelivered NotificationOutcome = iota
+	// NotificationFailed: Notify returned an error or did not return
+	// normally, or the Handler cannot decode (no Notify, a Version it does
+	// not have): 500.
+	NotificationFailed
+	// NotificationUnauthorized: 401, the bearer token was missing or
+	// wrong.
+	NotificationUnauthorized
+	// NotificationRefused: Authorize refused (403, or 503 for
+	// openadr.ErrUnavailable), or failed (500).
+	NotificationRefused
+	// NotificationDecisionEnded: Authorize allowed after the request's
+	// context ended: 503.
+	NotificationDecisionEnded
+	// NotificationInvalid: 400 or 413, the body is not a notification or
+	// too long.
+	NotificationInvalid
+	// NotificationVerified: the verification request of a VTN (GET with
+	// an echo) was answered, 200.
+	NotificationVerified
+	// NotificationOther: any other request, refused: 400 for a GET
+	// without an echo, 405 for another method.
+	NotificationOther
+	// NotificationNotAnswered: Notify or Authorize ended the goroutine
+	// (runtime.Goexit); net/http closes the connection. Status is 0.
+	NotificationNotAnswered
+)
+```
+
+#### func (NotificationOutcome) String
+
+```go
+func (o NotificationOutcome) String() string
+```
+
+### type NotificationReport
+
+```go
+type NotificationReport struct {
+	Outcome NotificationOutcome
+	// Status is the HTTP status written, 0 for none.
+	Status int
+	// ObjectType and Operation are those of the notification, empty when
+	// none was decoded.
+	ObjectType openadr.ObjectType
+	Operation  openadr.Operation
+	// RemoteAddr is the network address of the sender: an address, not an
+	// identity.
+	RemoteAddr string
+	// Err is the error behind the outcome: that of Notify or Authorize,
+	// ErrDecisionEnded, or why the body is not a notification. Its text
+	// may quote the body: it is for the application's log.
+	Err error
+}
+```
+
+NotificationReport is what became of a request, as Handler.OnNotification receives it. Its stage is "answered": the status was written to the http.ResponseWriter, and Delivered means Notify returned nil, not that the application acted on it.
+
+### type NotificationRequest
+
+```go
+type NotificationRequest struct {
+	// Notification is a copy of the notification, decoded.
+	Notification openadr.Notification
+	// BearerChecked says the request carried Handler.BearerToken: false
+	// when the Handler has none, and so anyone who can reach it is here.
+	BearerChecked bool
+	// RemoteAddr is the network address of the sender, as net/http has
+	// it: an address, not an identity.
+	RemoteAddr string
+	// TLS is the TLS state of the connection, nil without TLS: a client
+	// certificate in it was verified by the http.Server's tls.Config, as
+	// that configuration verifies, and by nothing here.
+	TLS *tls.ConnectionState
+}
+```
+
+NotificationRequest is what Handler.Authorize decides: a description of the request. Changing it changes nothing the Handler does.
 
 ### type RefusedError
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-openadr/auth"
+	"github.com/otfabric/go-openadr/internal/guard"
 )
 
 // Limiter decides whether a VTN takes a request now. It is asked once for
@@ -18,7 +19,10 @@ import (
 // is refused before, and costs a Limiter nothing.
 //
 // Implementations must be safe for concurrent use, and must not block: a
-// request that has to wait is refused, with the time to wait.
+// request that has to wait is refused, with the time to wait. Allow runs on
+// the goroutine of the request. One that panics refuses the request with
+// 500, and is logged; one that calls runtime.Goexit ends the request's
+// goroutine, and net/http closes the connection without an answer.
 type Limiter interface {
 	// Allow reports whether the request is taken. clientID is the client
 	// of the token, and empty for a client that did not authenticate, on a
@@ -33,10 +37,25 @@ func (s *Server) limited(w http.ResponseWriter, r *http.Request, id auth.Identit
 	if s.limiter == nil {
 		return false
 	}
-	ok, wait := s.limiter.Allow(id.ClientID, r.Pattern)
+	var (
+		ok   bool
+		wait time.Duration
+	)
+	// Until it has returned, the request is refused: a Limiter that ends
+	// the goroutine (runtime.Goexit) is reported so.
+	classify(r, OutcomeLimited, errNotReturned)
+	if fail := guard.Try("Config.Limiter", func() { ok, wait = s.limiter.Allow(id.ClientID, r.Pattern) }); fail != nil {
+		// A Limiter that panics takes nothing.
+		classify(r, OutcomeLimited, fail)
+		s.logger.Report(fail)
+		s.problem(w, r, http.StatusInternalServerError, "")
+		return true
+	}
 	if ok {
+		classify(r, OutcomeAnswered, nil)
 		return false
 	}
+	classify(r, OutcomeLimited, nil)
 	if wait > 0 {
 		// Whole seconds, rounded up: a client that comes back a moment
 		// early is refused again.

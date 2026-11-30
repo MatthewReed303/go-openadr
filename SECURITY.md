@@ -49,6 +49,25 @@ OpenADR 3.1 requires HTTPS. The library speaks HTTP over whatever it is given an
 - The VTN trusts its `auth.Validator` completely: the client ID and scopes it returns decide everything above. A validator that accepts tokens it should not is a hole no check here can close. An identity without a client ID is answered 500, since every object and target of a client is found by it
 - [docs/CONFORMANCE.md](docs/CONFORMANCE.md) lists where these rules are a reading of text the specification leaves open
 
+### Decision points
+
+OpenADR 3 defines the security of a VTN: OAuth 2.0 client credentials, scopes, and the roles of Business Logic and VEN. The module enforces what the specification defines, and hands what it does not define to the application at these points:
+
+| Decision point | Kind | Asked | Identity it sees | A failure |
+|---|---|---|---|---|
+| `auth.Validator` (VTN) | delegated: the only source of the client ID and scopes | once per request with a token, before anything else | the bearer token | panic 500; `runtime.Goexit` ends the request without an answer; an accepting answer after the client left 503 (`server.ErrDecisionEnded`); no effect in any case |
+| `server.Config.Limiter` | supplemental | after the token and the scope check, before the operation | the identity the Validator returned | panic 500, no effect |
+| `server.Config.Authorizer` | supplemental: it can only refuse what the VTN would do | before every operation and every notification by webhook, WebSocket or a VEN's MQTT topics, after the checks of the VTN, before any effect | the client ID and scopes the Validator returned; the remote address, which is an address and not an identity | panic 500; an allowing answer after `Close` or after the client left 503 (`server.ErrDecisionEnded`); never an allow |
+| `WebhookSender.Verify` | delegated: which callback URLs the VTN may send to | before a subscription is stored, for each callback URL | the URL | not verified: the subscription is refused |
+| `webhook.Handler.BearerToken`, `webhook.Handler.Authorize` | supplemental to the token (the token is the specification's) | before `Notify` | the token was checked (`BearerChecked`); the remote address and TLS state of the connection | panic 500; an allowing answer after the request ended 503 (`webhook.ErrDecisionEnded`); `Notify` is not called |
+| MQTT broker ACL | delegated to the broker | by the broker | the broker's | the broker's |
+
+A refusal is answered as the specification answers an error: a Problem body with the status the Authorizer's error selects (400, 401, 404, 409, 429, 500 or 503 for the sentinels of the package `openadr`, 403 for any other error), never with the text of that error. 404 hides that an object exists. [ERRORS.md](ERRORS.md#in-the-vtn) has the table.
+
+What a decision grants is that one operation or notification. The VTN keeps no grant: a WebSocket stays open until the client or `Close` ends it, a subscription until it is deleted, and whether a subscriber reads every object (`read_all`) is decided when it subscribes. Their notifications are asked about one by one, so refusing them ends what a client receives. A notification the outbox records is asked about once, when it is first sent.
+
+Every decision is reported (`server.Config.OnAuthorization`, `server.Config.OnRequestDone`, `webhook.Handler.OnNotification`, `auth.IssuerConfig.OnToken`); see [OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts). [LIMITATIONS.md](LIMITATIONS.md#decision-points) lists what is not asked.
+
 ### A VTN without authentication
 
 `server.Config.AllowAnonymous` answers requests that carry no token, as the specification allows for public information. Know what it opens before turning it on:
@@ -164,4 +183,4 @@ A retry policy makes a client send a request again. The client only does so wher
 
 - **Rate limiting of clients the VTN knows, and nothing before that.** `server.Config.Limiter` (with `server.NewRateLimiter`, a token bucket per client ID) is asked after a token was checked: it keeps a client that has gone wrong from taking the VTN down with it. Requests without a valid token are refused before it, at the cost of checking a token each, and are for a gateway to limit
 - **Limits per client on subscriptions only, by default.** Every write is checked against every subscription, so `server.Config.Limits` keeps at most 100 per client unless told otherwise. VENs, resources and reports have no limit unless one is set: a VEN that reports for as long as it runs makes ever more reports, and only the application knows when old ones can go
-- **No audit log.** Put one in front of the handler
+- **No audit log of its own.** `server.Config.OnRequestDone` and `OnAuthorization` give the facts to write one; the module writes none

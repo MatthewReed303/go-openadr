@@ -225,9 +225,16 @@ func (o *outbox) warn(msg string, d storage.Delivery, err error) {
 // Store, the sender or the clock. It reports false when that did not
 // return normally, which is logged: the caller goes on as after an error,
 // and the notification stays recorded for the loop to take up again.
+//
+// One that calls runtime.Goexit ends the goroutine: next, confirmed and run
+// release what they hold in deferred calls, and run starts again.
 func (o *outbox) call(callback string, f func()) bool {
 	return o.s.logger.Call(callback, f)
 }
+
+// errNotRecorded is the error of an AddDelivery that did not return
+// normally.
+var errNotRecorded = errors.New("server: Outbox.AddDelivery did not return normally")
 
 // add records a notification and sees to its delivery.
 func (o *outbox) add(ctx context.Context, subscriptionID, callbackURL, bearerToken string, body []byte) {
@@ -237,7 +244,8 @@ func (o *outbox) add(ctx context.Context, subscriptionID, callbackURL, bearerTok
 		if !o.admit(o.clientOf(ctx, subscriptionID), d) {
 			return
 		}
-		err = o.store.AddDelivery(ctx, d)
+		err = errNotRecorded
+		o.call("Outbox.AddDelivery", func() { err = o.store.AddDelivery(ctx, d) })
 		if err != nil {
 			o.forget(d.ID)
 		}
@@ -246,7 +254,7 @@ func (o *outbox) add(ctx context.Context, subscriptionID, callbackURL, bearerTok
 		// It cannot be kept: it is sent all the same, once, as a VTN
 		// without an outbox would.
 		o.warn("openadr: a notification could not be recorded and will not survive a restart", d, err)
-		o.sender.Send(callbackURL, bearerToken, body)
+		o.call("ConfirmingSender.Send", func() { o.sender.Send(callbackURL, bearerToken, body) })
 		return
 	}
 	o.pump(callbackURL)
@@ -291,7 +299,21 @@ func (o *outbox) release(callbackURL string) {
 // next hands the oldest notification of a callback URL to the sender and
 // arranges for the one after it to follow. queue is what is known to be
 // recorded for the URL, oldest first; when it is empty the store is asked.
+//
+// A callback that ends the goroutine (runtime.Goexit) releases the URL, and
+// the loop takes it up again.
 func (o *outbox) next(callbackURL string, queue []storage.Delivery) {
+	returned := false
+	defer func() {
+		if !returned {
+			o.release(callbackURL)
+		}
+	}()
+	o.deliverNext(callbackURL, queue)
+	returned = true
+}
+
+func (o *outbox) deliverNext(callbackURL string, queue []storage.Delivery) {
 	// Without the request that caused any of it: that is long answered.
 	ctx := context.Background()
 	for {
@@ -384,6 +406,18 @@ func (o *outbox) next(callbackURL string, queue []storage.Delivery) {
 // confirmed is what the sender said of d: forgotten when it was delivered
 // or refused for good, and the next of the URL follows.
 func (o *outbox) confirmed(ctx context.Context, callbackURL string, d storage.Delivery, rest []storage.Delivery, err error) {
+	returned := false
+	defer func() {
+		if !returned {
+			// A callback ended the goroutine: the loop takes the URL up.
+			o.release(callbackURL)
+		}
+	}()
+	o.settle(ctx, callbackURL, d, rest, err)
+	returned = true
+}
+
+func (o *outbox) settle(ctx context.Context, callbackURL string, d storage.Delivery, rest []storage.Delivery, err error) {
 	var refused interface{ Permanent() bool }
 	final := errors.As(err, &refused) && refused.Permanent()
 	if err != nil && !final {
@@ -437,8 +471,23 @@ func webhookToken(rec storage.SubscriptionRecord, callbackURL string) (string, b
 
 // run takes up what is recorded and not being delivered: at once, for what
 // a VTN before this one left behind, and then every so often.
+//
+// A callback that ends its goroutine (runtime.Goexit) ends that round: a
+// new goroutine takes over.
 func (o *outbox) run() {
-	defer close(o.done)
+	normal := false
+	defer func() {
+		if normal {
+			close(o.done)
+			return
+		}
+		go o.run()
+	}()
+	o.loop()
+	normal = true
+}
+
+func (o *outbox) loop() {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {

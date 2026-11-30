@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	openadr "github.com/otfabric/go-openadr"
@@ -16,9 +17,11 @@ import (
 // read, create, update and delete by ID. Searches differ per type and are
 // written out in handlers.go.
 type kind[T interface{ Validate() error }, F any] struct {
-	codec wire.ObjectCodec[T]
-	coll  storage.Collection[T, F]
-	meta  func(*T) *openadr.Metadata
+	// objType is the type of the objects, as an Authorizer is told it.
+	objType openadr.ObjectType
+	codec   wire.ObjectCodec[T]
+	coll    storage.Collection[T, F]
+	meta    func(*T) *openadr.Metadata
 	// see returns v as the client may see it, or false if the client may
 	// not know of it; the client is then told it does not exist.
 	see func(ctx context.Context, id auth.Identity, v T) (T, bool, error)
@@ -56,9 +59,14 @@ func (k kind[T, F]) find(r *http.Request, id auth.Identity) (T, error) {
 		return zero, err
 	}
 	if !ok {
-		return zero, openadr.ErrNotFound
+		return zero, errHidden
 	}
 	return v, nil
+}
+
+// copy returns a copy of v for an Authorizer.
+func (k kind[T, F]) copy(v T) func() any {
+	return func() any { return copyOf(k.codec, v) }
 }
 
 func get[T interface{ Validate() error }, F any](s *Server, k kind[T, F]) handler {
@@ -66,6 +74,9 @@ func get[T interface{ Validate() error }, F any](s *Server, k kind[T, F]) handle
 		v, err := k.find(r, id)
 		if err != nil {
 			s.fail(w, r, err)
+			return
+		}
+		if !s.authorize(w, r, id, k.objType, k.meta(&v).ID, k.copy(v)) {
 			return
 		}
 		k.notifyRead(s, r, k.meta(&v).ID)
@@ -105,8 +116,14 @@ func readPage[T interface{ Validate() error }, F any](s *Server, r *http.Request
 func create[T interface{ Validate() error }, F any](s *Server, k kind[T, F]) handler {
 	return func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 		v, form, err := readObject(s, w, r, k.codec)
+		if err == nil && s.authorizer != nil {
+			err = k.authorizeWrite(w, r, s, id, v, form, nil)
+		}
 		if err == nil {
 			v, err = k.admitNew(r.Context(), s, id, v, form)
+		}
+		if errors.Is(err, errAnswered) {
+			return
 		}
 		if err != nil {
 			s.fail(w, r, err)
@@ -115,6 +132,33 @@ func create[T interface{ Validate() error }, F any](s *Server, k kind[T, F]) han
 		k.notify(s, r, openadr.OperationCreate, v)
 		writeObject(s, w, r, http.StatusCreated, k.codec, v)
 	}
+}
+
+// errAnswered says the request has been answered: an Authorizer refused.
+var errAnswered = errors.New("server: answered")
+
+// authorizeWrite asks the Authorizer about a create (old nil) or an update
+// of old to v: after the access rules have admitted v, as they will again
+// when it is stored, and with v as it would be stored. It returns
+// errAnswered when the Authorizer refused, and the error of the access
+// rules when they did.
+func (k kind[T, F]) authorizeWrite(w http.ResponseWriter, r *http.Request, s *Server, id auth.Identity, v T, form wire.Form, old *T) error {
+	admitted := v
+	if k.admit != nil {
+		var err error
+		if admitted, err = k.admit(r.Context(), id, v, form, old); err != nil {
+			return err
+		}
+	}
+	objectID := ""
+	if old != nil {
+		objectID = k.meta(old).ID
+		*k.meta(&admitted) = *k.meta(old)
+	}
+	if !s.authorize(w, r, id, k.objType, objectID, k.copy(admitted)) {
+		return errAnswered
+	}
+	return nil
 }
 
 // admitNew admits and stores a new object. It holds s.writing, so that
@@ -157,8 +201,17 @@ func update[T interface{ Validate() error }, F any](s *Server, k kind[T, F]) han
 		// ven, say) is then what is stored when it is replaced, however
 		// long the client takes to send the body.
 		v, form, err := readObject(s, w, r, k.codec)
+		if err == nil && s.authorizer != nil {
+			var old T
+			if old, err = k.find(r, id); err == nil {
+				err = k.authorizeWrite(w, r, s, id, v, form, &old)
+			}
+		}
 		if err == nil {
 			v, err = k.replace(r, s, id, v, form)
+		}
+		if errors.Is(err, errAnswered) {
+			return
 		}
 		if err != nil {
 			s.fail(w, r, err)
@@ -191,6 +244,16 @@ func (k kind[T, F]) replace(r *http.Request, s *Server, id auth.Identity, v T, f
 
 func remove[T interface{ Validate() error }, F any](s *Server, k kind[T, F]) handler {
 	return func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+		if s.authorizer != nil {
+			v, err := k.find(r, id)
+			if err != nil {
+				s.fail(w, r, err)
+				return
+			}
+			if !s.authorize(w, r, id, k.objType, k.meta(&v).ID, k.copy(v)) {
+				return
+			}
+		}
 		v, err := k.delete(r, s, id)
 		if err != nil {
 			s.fail(w, r, err)

@@ -23,6 +23,7 @@ import (
 func businessLogicOnly(s *Server, h handler) handler {
 	return func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 		if !id.IsBusinessLogic() {
+			classify(r, OutcomeForbidden, nil)
 			s.problem(w, r, http.StatusForbidden, "only Business Logic may write resource groups")
 			return
 		}
@@ -95,9 +96,10 @@ func (v groupView) show(g openadr.ResourceGroup) (openadr.ResourceGroup, bool) {
 
 func (s *Server) resourceGroups() kind[openadr.ResourceGroup, storage.ResourceGroupFilter] {
 	return kind[openadr.ResourceGroup, storage.ResourceGroupFilter]{
-		codec: s.codec.ResourceGroups,
-		coll:  s.store.ResourceGroups(),
-		meta:  func(g *openadr.ResourceGroup) *openadr.Metadata { return &g.Metadata },
+		objType: openadr.ObjectResourceGroup,
+		codec:   s.codec.ResourceGroups,
+		coll:    s.store.ResourceGroups(),
+		meta:    func(g *openadr.ResourceGroup) *openadr.Metadata { return &g.Metadata },
 		see: func(ctx context.Context, id auth.Identity, g openadr.ResourceGroup) (openadr.ResourceGroup, bool, error) {
 			view, err := s.viewGroups(ctx, id)
 			if err != nil {
@@ -154,6 +156,9 @@ func (s *Server) listResourceGroups(w http.ResponseWriter, r *http.Request, id a
 		if g, ok := view.show(g); ok {
 			out = append(out, g)
 		}
+	}
+	if !s.authorize(w, r, id, openadr.ObjectResourceGroup, "", nil) {
+		return
 	}
 	writeList(s, w, r, s.codec.ResourceGroups, out, pg)
 }

@@ -176,6 +176,9 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, id auth.Ide
 		s.problem(w, r, http.StatusUnauthorized, "this operation needs a bearer token")
 		return
 	}
+	if !s.authorize(w, r, id, "", "", nil) {
+		return
+	}
 	if !ws.IsUpgrade(r) {
 		w.Header().Set("Upgrade", "websocket")
 		s.problem(w, r, http.StatusUpgradeRequired, "this is the address of a WebSocket")
@@ -200,7 +203,7 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, id auth.Ide
 	conn, status, err := ws.AcceptAfter(w, r, func() {
 		opened = true
 		if s.socketMetrics != nil {
-			s.logger.Call("SocketMetrics.OnSocketOpened", s.socketMetrics.OnSocketOpened)
+			s.logger.CallIsolated("SocketMetrics.OnSocketOpened", s.socketMetrics.OnSocketOpened)
 		}
 	})
 	if opened && s.socketMetrics != nil {
@@ -211,7 +214,7 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, id auth.Ide
 				reason = map[int]string{ws.CloseTryAgainLater: SocketSlow, ws.CloseGoingAway: SocketShutdown}[c.why]
 			default:
 			}
-			s.logger.Call("SocketMetrics.OnSocketClosed", func() { s.socketMetrics.OnSocketClosed(reason) })
+			s.logger.CallIsolated("SocketMetrics.OnSocketClosed", func() { s.socketMetrics.OnSocketClosed(reason) })
 		}()
 	}
 	if err != nil {
@@ -279,6 +282,8 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, id auth.Ide
 // Now as the VTN calls them for an Outbox: those may run on the goroutines
 // Close waits for.
 func (s *Server) Close() error {
+	// From here a decision that allows has refused (Authorizer).
+	s.closed.Store(true)
 	if s.outbox != nil {
 		s.outbox.close()
 	}

@@ -111,6 +111,9 @@ func (s *Server) notify(ctx context.Context, op openadr.Operation, sub subject) 
 		for _, oo := range matching {
 			switch {
 			case sent[oo.CallbackURL]:
+			case !s.notificationAllowed(ctx, rec.ClientID, rec.ReadsAll, sub, body, notificationOf(op, rec.ID, oo)):
+				// Refused: this one is not sent, the others are asked
+				// about on their own.
 			case oo.Mechanism == openadr.MechanismWebSocket:
 				if s.sockets != nil {
 					s.sockets.send(rec.ClientID, body, func() { s.notified(MechanismWebSocket, sub, op) })
@@ -122,13 +125,25 @@ func (s *Server) notify(ctx context.Context, op openadr.Operation, sub subject) 
 				if s.outbox != nil {
 					s.outbox.add(ctx, rec.ID, oo.CallbackURL, oo.BearerToken, body)
 				} else {
-					s.webhooks.Send(oo.CallbackURL, oo.BearerToken, body)
+					// On a goroutine of its own: a sender that does not
+					// return normally costs this notification only.
+					s.logger.CallIsolated("WebhookSender.Send", func() { s.webhooks.Send(oo.CallbackURL, oo.BearerToken, body) })
 				}
 			}
 			// The callback URL of a WebSocket entry is empty.
 			sent[oo.CallbackURL] = true
 		}
 	}
+}
+
+// notificationOf describes, for an Authorizer, the notification of a
+// subscription entry.
+func notificationOf(op openadr.Operation, subscriptionID string, oo openadr.ObjectOperation) NotificationDecision {
+	nd := NotificationDecision{Operation: op, Mechanism: MechanismWebhook, SubscriptionID: subscriptionID, CallbackURL: oo.CallbackURL}
+	if oo.Mechanism == openadr.MechanismWebSocket {
+		nd.Mechanism, nd.CallbackURL = MechanismWebSocket, ""
+	}
+	return nd
 }
 
 func (s *Server) logNotify(sub subject, err error) {
@@ -156,7 +171,7 @@ func (s *Server) findSubscription(r *http.Request, id auth.Identity) (storage.Su
 		return rec, err
 	}
 	if !owns(id, rec.ClientID) {
-		return storage.SubscriptionRecord{}, openadr.ErrNotFound
+		return storage.SubscriptionRecord{}, errHidden
 	}
 	return rec, nil
 }
@@ -213,7 +228,9 @@ func (s *Server) verifyCallbacks(ctx context.Context, sub openadr.Subscription, 
 			return &openadr.ValidationError{Field: checks[i].field + ".callbackUrl", Reason: err.Error()}
 		}
 	}
-	return nil
+	// A verification that succeeded after the client went away does not
+	// make a subscription for it.
+	return ctx.Err()
 }
 
 // verifyAll verifies the URLs, verifyAtOnce at a time, and returns the
@@ -239,13 +256,23 @@ var errNotVerified = errors.New("could not be verified")
 // and the URL counts as not verified.
 func verifyOne(ctx context.Context, hooks WebhookSender, log guard.Logger, urls []string, errs []error, i int, slots chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
-	slots <- struct{}{}
-	fail := guard.Try("WebhookSender.Verify", func() { errs[i] = hooks.Verify(ctx, urls[i]) })
-	<-slots
-	if fail != nil {
-		errs[i] = errNotVerified
-		log.Report(fail)
+	// Until Verify has returned, the URL is not verified: one that ends
+	// this goroutine (runtime.Goexit) leaves it so, and its slot free.
+	errs[i] = errNotVerified
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		errs[i] = ctx.Err()
+		return
 	}
+	defer func() { <-slots }()
+	var err error
+	fail := guard.Try("WebhookSender.Verify", func() { err = hooks.Verify(ctx, urls[i]) })
+	if fail != nil {
+		log.Report(fail)
+		return
+	}
+	errs[i] = err
 }
 
 // verifyAtOnce is how many callback URLs of one subscription are verified
@@ -258,6 +285,9 @@ func (s *Server) getSubscription(w http.ResponseWriter, r *http.Request, id auth
 		s.fail(w, r, err)
 		return
 	}
+	if !s.authorize(w, r, id, openadr.ObjectSubscription, rec.ID, s.subscriptionCopy(rec.Subscription)) {
+		return
+	}
 	if s.reads {
 		s.notify(r.Context(), openadr.OperationRead, subscriptionSubject(rec.Subscription))
 	}
@@ -266,10 +296,19 @@ func (s *Server) getSubscription(w http.ResponseWriter, r *http.Request, id auth
 
 func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	sub, _, err := readObject(s, w, r, s.codec.Subscriptions)
-	if err == nil {
-		err = s.verifyCallbacks(r.Context(), sub, nil)
-	}
 	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	// The VTN writes clientID from the token, and remembers what kind of
+	// client subscribed.
+	sub.ClientID = id.ClientID
+	// Asked before the callback URLs are verified: verifying sends a
+	// request to each.
+	if !s.authorize(w, r, id, openadr.ObjectSubscription, "", s.subscriptionCopy(sub)) {
+		return
+	}
+	if err = s.verifyCallbacks(r.Context(), sub, nil); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -277,9 +316,6 @@ func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, id a
 		s.fail(w, r, err)
 		return
 	}
-	// The VTN writes clientID from the token, and remembers what kind of
-	// client subscribed.
-	sub.ClientID = id.ClientID
 	rec := storage.SubscriptionRecord{Subscription: sub, ReadsAll: id.IsBusinessLogic()}
 	if err := s.storeSubscription(r.Context(), rec); err != nil {
 		s.fail(w, r, err)
@@ -296,15 +332,20 @@ func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request, id a
 		return
 	}
 	sub, _, err := readObject(s, w, r, s.codec.Subscriptions)
-	if err == nil {
-		err = s.verifyCallbacks(r.Context(), sub, &old.Subscription)
-	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	// Whose subscription it is does not change.
-	sub.Metadata, sub.ClientID = s.modified(old.Metadata), old.ClientID
+	sub.Metadata, sub.ClientID = old.Metadata, old.ClientID
+	if !s.authorize(w, r, id, openadr.ObjectSubscription, old.ID, s.subscriptionCopy(sub)) {
+		return
+	}
+	if err = s.verifyCallbacks(r.Context(), sub, &old.Subscription); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	sub.Metadata = s.modified(old.Metadata)
 	rec := storage.SubscriptionRecord{Subscription: sub, ReadsAll: old.ReadsAll}
 	if err := s.store.Subscriptions().Update(r.Context(), rec); err != nil {
 		s.fail(w, r, err)
@@ -316,6 +357,9 @@ func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request, id a
 
 func (s *Server) deleteSubscription(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	rec, err := s.findSubscription(r, id)
+	if err == nil && !s.authorize(w, r, id, openadr.ObjectSubscription, rec.ID, s.subscriptionCopy(rec.Subscription)) {
+		return
+	}
 	if err == nil {
 		rec, err = s.store.Subscriptions().Delete(r.Context(), rec.ID)
 	}
@@ -366,12 +410,20 @@ func (s *Server) listSubscriptions(w http.ResponseWriter, r *http.Request, id au
 			out = append(out, rec.Subscription)
 		}
 	}
+	if !s.authorize(w, r, id, openadr.ObjectSubscription, "", nil) {
+		return
+	}
 	if s.reads {
 		for _, sub := range paginate(out, pg) {
 			s.notify(r.Context(), openadr.OperationRead, subscriptionSubject(sub))
 		}
 	}
 	writeList(s, w, r, s.codec.Subscriptions, out, pg)
+}
+
+// subscriptionCopy returns a copy of sub for an Authorizer.
+func (s *Server) subscriptionCopy(sub openadr.Subscription) func() any {
+	return func() any { return copyOf(s.codec.Subscriptions, sub) }
 }
 
 // storeSubscription creates rec, within the client's limit of

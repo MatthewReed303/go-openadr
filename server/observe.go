@@ -4,6 +4,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,11 +16,16 @@ import (
 )
 
 // Metrics receives a callback for every request a VTN serves. The
-// callbacks run on the goroutine of the request, without a lock of the VTN
-// held, and must not block: count, observe, return. Implementations must
-// be safe for concurrent use. A callback that does not return normally is
-// logged (see Config.Logger), and the request goes on as if it had
-// returned.
+// callbacks run on a goroutine of their own while the goroutine of the
+// request waits for them, without a lock of the VTN held, and must not
+// block: count, observe, return. Implementations must be safe for
+// concurrent use. A callback that does not return normally, by a panic or
+// runtime.Goexit, is logged (see Config.Logger), and the request goes on
+// as if it had returned.
+//
+// The optional extensions below are found by type assertion: a wrapper of
+// a Metrics must implement and forward them itself, and
+// Server.MetricsExtensions says which were found.
 //
 // op names the operation by method and path as the specification writes
 // it, such as "GET /events" or "PUT /programs/{id}". A request that is not
@@ -54,8 +60,8 @@ const (
 )
 
 // NotificationMetrics is an optional extension of Metrics. Its callback
-// runs on the goroutine of the request that changed the object, without a
-// lock of the VTN held, as those of Metrics do.
+// runs for the request that changed the object, without a lock of the VTN
+// held, as those of Metrics do.
 type NotificationMetrics interface {
 	// OnNotification is called for every notification the VTN hands to a
 	// mechanism: one per webhook request queued, per message published to
@@ -75,9 +81,8 @@ const (
 )
 
 // SocketMetrics is an optional extension of Metrics, for a VTN with
-// Config.WebSocket. Its callbacks run on the goroutine of the request that
-// opened the WebSocket, without a lock of the VTN held, as those of
-// Metrics do.
+// Config.WebSocket. Its callbacks run for the request that opened the
+// WebSocket, without a lock of the VTN held, as those of Metrics do.
 type SocketMetrics interface {
 	// OnSocketOpened is called when a client has opened a WebSocket.
 	OnSocketOpened()
@@ -127,36 +132,53 @@ func (o *observed) Unwrap() http.ResponseWriter { return o.ResponseWriter }
 func (o *observed) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := http.NewResponseController(o.ResponseWriter).Hijack()
 	if err == nil {
+		if o.status == 0 {
+			o.status = http.StatusSwitchingProtocols
+		}
 		o.finish(http.StatusSwitchingProtocols)
 	}
 	return conn, rw, err
 }
 
 func (o *observed) finish(status int) {
-	o.once.Do(func() { o.done(status) })
+	if o.done != nil {
+		o.once.Do(func() { o.done(status) })
+	}
 }
 
-// observe serves a request and reports it to the metrics and the log.
+// observe serves a request and reports it to the metrics, the log and
+// OnRequestDone.
 func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 	debug := s.logger.Enabled(r.Context(), slog.LevelDebug)
-	if s.metrics == nil && !debug {
+	if s.metrics == nil && !debug && !s.tracking {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
 	op, start := s.opOf(r), time.Now()
-	s.metric("Metrics.OnRequest", func(m Metrics) { m.OnRequest(op) })
 	o := &observed{ResponseWriter: w}
-	o.done = func(status int) {
-		duration := time.Since(start)
-		s.metric("Metrics.OnResponse", func(m Metrics) { m.OnResponse(op, status, duration) })
-		if debug {
-			// The operation, not the path: IDs stay out of the log unless
-			// asked for by a failure, which logError reports.
-			s.logger.Log(r.Context(), slog.LevelDebug, "openadr: request", slog.String("op", op), slog.Int("status", status), slog.Duration("duration", duration))
+	if s.tracking {
+		t := &tracked{id: s.requests.Add(1)}
+		r = r.WithContext(context.WithValue(r.Context(), trackKey{}, t))
+		// Deferred: a request whose handler did not return normally is
+		// reported too, as not answered.
+		defer s.requestDone(t, o, r, op, start)
+	}
+	if s.metrics != nil || debug {
+		s.metric("Metrics.OnRequest", func(m Metrics) { m.OnRequest(op) })
+		o.done = func(status int) {
+			duration := time.Since(start)
+			s.metric("Metrics.OnResponse", func(m Metrics) { m.OnResponse(op, status, duration) })
+			if debug {
+				// The operation, not the path: IDs stay out of the log unless
+				// asked for by a failure, which logError reports.
+				s.logger.Log(r.Context(), slog.LevelDebug, "openadr: request", slog.String("op", op), slog.Int("status", status), slog.Duration("duration", duration))
+			}
 		}
 	}
 	s.mux.ServeHTTP(o, r)
 	if o.status == 0 {
+		// net/http answers 200 for a handler that returned and wrote
+		// nothing.
 		o.status = http.StatusOK
 	}
 	o.finish(o.status)
@@ -165,13 +187,13 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 // notified reports a notification handed to a mechanism.
 func (s *Server) notified(mechanism string, sub subject, op openadr.Operation) {
 	if s.notifications != nil {
-		s.logger.Call("NotificationMetrics.OnNotification", func() { s.notifications.OnNotification(mechanism, sub.kind, op) })
+		s.logger.CallIsolated("NotificationMetrics.OnNotification", func() { s.notifications.OnNotification(mechanism, sub.kind, op) })
 	}
 }
 
 // metric calls a callback of the Metrics, when there are any.
 func (s *Server) metric(callback string, f func(Metrics)) {
 	if s.metrics != nil {
-		s.logger.Call(callback, func() { f(s.metrics) })
+		s.logger.CallIsolated(callback, func() { f(s.metrics) })
 	}
 }

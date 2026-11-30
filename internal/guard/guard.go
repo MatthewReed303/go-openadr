@@ -61,6 +61,44 @@ func Try(callback string, f func()) (fail *Failure) {
 	return nil
 }
 
+// Goexit is the Value of a Failure whose call ended its goroutine with
+// runtime.Goexit.
+const Goexit = goexit("runtime.Goexit")
+
+type goexit string
+
+func (g goexit) String() string { return string(g) }
+
+// Isolate calls f, the application's code that callback names, on a
+// goroutine of its own and waits for it: a call that panics, and also one
+// that calls runtime.Goexit, which no recover sees, ends that goroutine
+// and not the caller's. It returns nil when f returns, and the Failure
+// otherwise, with the Value Goexit for runtime.Goexit. It is for a caller
+// whose goroutine must go on whatever f does, and that hands f nothing
+// tied to its own goroutine.
+func Isolate(callback string, f func()) (fail *Failure) {
+	done := make(chan struct{})
+	go func() {
+		returned := false
+		defer func() {
+			if !returned {
+				value := recover()
+				if value == nil {
+					// Since Go 1.21 panic(nil) is recovered as a
+					// *runtime.PanicNilError: nil is runtime.Goexit.
+					value = Goexit
+				}
+				fail = &Failure{callback: callback, value: value, stack: string(debug.Stack())}
+			}
+			close(done)
+		}()
+		f()
+		returned = true
+	}()
+	<-done
+	return fail
+}
+
 // Logger is the application's logger, or none. Each method calls the
 // handler as slog.Logger does, and a handler that does not return normally
 // costs that entry and nothing else. The zero Logger discards everything.
@@ -121,6 +159,14 @@ func (g Logger) Report(fail *Failure) {
 // that holds no lock. It reports whether f returned normally.
 func (g Logger) Call(callback string, f func()) bool {
 	fail := Try(callback, f)
+	g.Report(fail)
+	return fail == nil
+}
+
+// CallIsolated calls f as Isolate does and reports a failure at once. It
+// reports whether f returned normally.
+func (g Logger) CallIsolated(callback string, f func()) bool {
+	fail := Isolate(callback, f)
 	g.Report(fail)
 	return fail == nil
 }
