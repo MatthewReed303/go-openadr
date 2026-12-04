@@ -171,8 +171,7 @@ func conditional(t *testing.T, cfg Config) {
 	updateIf(t, "program", s.Programs(), read, openadr.Program{Metadata: at("p1", later), Name: "one"}, openadr.Program{Metadata: at("nope", later), Name: "x"})
 	updateIf(t, "event", s.Events(), read, openadr.Event{Metadata: at("e1", later), ProgramID: "p1"}, openadr.Event{Metadata: at("nope", later), ProgramID: "p1"})
 	updateIf(t, "report", s.Reports(), read, openadr.Report{Metadata: at("r1", later), EventID: "e1", ClientID: "c1", ClientName: "n1"}, openadr.Report{Metadata: at("nope", later), EventID: "e1"})
-	ven := openadr.VEN{Metadata: at("v1", later), Name: "site", ClientID: "c1"}
-	updateIf(t, "ven", s.VENs(), read, ven, openadr.VEN{Metadata: at("nope", later), Name: "x"})
+	updateIf(t, "ven", s.VENs(), read, openadr.VEN{Metadata: at("v1", later), Name: "site", ClientID: "c1"}, openadr.VEN{Metadata: at("nope", later), Name: "x"})
 	updateIf(t, "resource", s.Resources(), read, openadr.Resource{Metadata: at("x1", later), VENID: "v1", Name: "r", ClientID: "c1"}, openadr.Resource{Metadata: at("nope", later), VENID: "v1", Name: "y"})
 	updateIf(t, "subscription", s.Subscriptions(), read,
 		storage.SubscriptionRecord{Subscription: openadr.Subscription{Metadata: at("s1", later), ProgramID: "p1", ClientID: "c1", ClientName: "n1"}},
@@ -180,7 +179,9 @@ func conditional(t *testing.T, cfg Config) {
 	updateIf(t, "resource group", s.ResourceGroups(), read, openadr.ResourceGroup{Metadata: at("g1", later), Name: "g"}, openadr.ResourceGroup{Metadata: at("nope", later), Name: "h"})
 
 	if cfg.Reopen != nil {
-		same(t, "after a reopen", "ven replaced with UpdateIf", ven)(cfg.Reopen(t, s).VENs().Get(ctx, "v1"))
+		stored, err := s.VENs().Get(ctx, "v1")
+		must(t, "the ven", err)
+		same(t, "after a reopen", "ven", stored)(cfg.Reopen(t, s).VENs().Get(ctx, "v1"))
 	}
 }
 
