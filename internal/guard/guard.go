@@ -251,3 +251,36 @@ func (c *Calls) In() (n int, entered <-chan struct{}) {
 	}
 	return c.in, c.entered
 }
+
+// NewFailure is a Failure of callback that ended with value, with the
+// stack of the calling goroutine: for a caller that saw the call end
+// without Try or Isolate, such as by runtime.Goexit.
+func NewFailure(callback string, value any) *Failure {
+	return &Failure{callback: callback, value: value, stack: string(debug.Stack())}
+}
+
+// Within calls f, the application's code that callback names, on a
+// goroutine of its own and waits for it until ctx ends. It returns what f
+// returned and ok when f returned; the Failure when f panicked or called
+// runtime.Goexit; and ok false with no Failure when ctx ended first: the
+// call is then abandoned, and what it returns later is discarded. A caller
+// counts abandoned calls; f must not touch what the caller keeps.
+func Within[T any](ctx context.Context, callback string, f func() T) (v T, fail *Failure, ok bool) {
+	type result struct {
+		v    T
+		fail *Failure
+	}
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		r.fail = Isolate(callback, func() { r.v = f() })
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		return r.v, r.fail, r.fail == nil
+	case <-ctx.Done():
+		var zero T
+		return zero, nil, false
+	}
+}
