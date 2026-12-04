@@ -369,11 +369,24 @@ func (v *JWTValidator) keysFor(ctx context.Context, kid string) ([]any, error) {
 	if v.cfg.JWKSURL == "" {
 		return keys, nil
 	}
+	// The clock is the application's (JWTConfig.Now): it is read with no
+	// lock held, so that one that is slow holds this validation only.
+	var now time.Time
+	clocked := false
 	v.mu.Lock()
+	for {
+		_, known := v.fetched[kid]
+		if known || v.fetching != nil || v.lastFetch.IsZero() || clocked {
+			break
+		}
+		v.mu.Unlock()
+		now, clocked = v.cfg.Now(), true
+		v.mu.Lock()
+	}
 	_, known := v.fetched[kid]
 	// The interval holds while the key set has never been had too:
 	// otherwise every request would wait on a provider that is down.
-	if !known && v.fetching == nil && (v.lastFetch.IsZero() || v.cfg.Now().Sub(v.lastFetch) >= refetchAfter) {
+	if !known && v.fetching == nil && (v.lastFetch.IsZero() || clocked && now.Sub(v.lastFetch) >= refetchAfter) {
 		v.fetching = make(chan struct{})
 		// The fetch is not tied to the request that asked for it: a client
 		// that goes away must not decide whether, or when, the key set is
