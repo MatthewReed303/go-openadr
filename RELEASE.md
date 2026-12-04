@@ -1,5 +1,36 @@
 # go-openadr Releases
 
+## v0.10.1
+
+**Date:** 2026-12-04
+**Previous release:** v0.10.0
+
+A patch release for engineering policy 1.8 (CONC-R02, bounded impact of application code). `webhook.Sender.Close(ctx)` and `mqtt.Publisher.Close(ctx)` keep the contract they document: they return when their context ends, also while a callback of the application blocks. No API changes; no dependency changes; the policy pin stays at 1.7.
+
+Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-openadr.md)): OADR-3 (priority P0) is mitigated, not closed: the bounded `Close(ctx)`, which the assessment gives as its first step, is done; the Metrics, done functions and the Logger still run synchronously on the Sender's workers and the Publisher's goroutine, so one that blocks still holds them (the staged move to asynchronous, counted delivery is a later minor). Still open: OADR-1, OADR-2 and the other findings of the assessment.
+
+### Fixed
+
+- **`webhook.Sender.Close(ctx)`** returns `ctx.Err()` once its context has ended and each worker has stopped or is in a callback of the application (the Metrics, a done function, the Logger's handler, the `SenderConfig.HTTPClient`). Before, it went on waiting for the workers without bound after the context ended. A worker held by a callback is abandoned: it stays counted until the callback returns, then gives up what is left without another request and ends. Done functions and `OnFailed` for what is given up may now run after `Close` returned. A worker in the library's own code is still waited for.
+- **`mqtt.Publisher.Close(ctx)`** returns `ctx.Err()` once its context has ended and the Publisher has stopped or is held by a callback (the Metrics, the Logger's handler, `OnLateAck`). Before, it waited for the callback without bound. Once the callback returns, the Publisher publishes nothing more.
+- `webhook.Sender.Close` no longer starts a goroutine per call to wait for the workers.
+
+### Tests
+
+- `TestSenderCloseAbandonsACallback`, `TestSenderCloseWaitsForItsOwnWork` (`notification/webhook`) and `TestPublisherCloseAbandonsACallback` (`notification/mqtt`): C1, C11. With `OnDelivered` or `OnPublished` held, `Close` with an ended context returns `context.Canceled`; the abandoned callback is counted and is the only goroutine left; once released, nothing more is sent and no goroutine remains (the package's leak check). Both "abandons" tests fail at v0.10.0 (`Close` does not return).
+- `TestCloseDoesNotSendWhatIsQueued` waits for the give-up of the queue, which may now end after `Close` returned.
+
+### Documentation
+
+- `webhook.Sender.Close`, `mqtt.Publisher.Close`; API.md, LIMITATIONS.md, TESTING.md (L15).
+
+### Verification
+
+- `make check`.
+- gorelease against v0.10.0: no API changes; v0.10.1 is a valid version.
+
+---
+
 ## v0.10.0
 
 **Date:** 2026-11-30

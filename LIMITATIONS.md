@@ -41,6 +41,11 @@ in [INTEROP.md](INTEROP.md), the security consequences in
 - `timeline.ReadCSV` stops after about a million rows, and bounds neither
   the length of a line nor the size of its input: wrap an input that is not
   trusted in an `io.LimitReader`.
+- The Metrics, the done function of `SendConfirmed` and the Logger's
+  handler run synchronously on the `webhook.Sender`'s workers (4 by
+  default) and on the `mqtt.Publisher`'s one publishing goroutine: one that
+  blocks holds that worker, or every MQTT publish. `Close(ctx)` returns
+  when ctx ends and abandons such a callback; it does not end it.
 - `client.Each` stops at a VTN that returns the same full page again, which
   means it ignores `skip`. A VTN that keeps returning full pages of new
   objects is not told apart from a long result: end it with the context or

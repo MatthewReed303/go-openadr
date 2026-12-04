@@ -94,6 +94,10 @@ type Publisher struct {
 	// running bounds what run waits for; Close ends it, with stop. It is a
 	// pointer so that Publisher stays comparable.
 
+	// calls counts run, and a reader of a connection in OnLateAck, while
+	// they are in a callback: a Close that ran out of time abandons them.
+	// A pointer, as running.
+
 	// waitedFor are the goroutines Close waits for: that of run, and one
 	// that reads a connection while it is in OnLateAck, which run may wait
 	// for. A Close on one of them does not wait. A pointer, as running.
@@ -125,7 +129,7 @@ NewPublisher returns a running Publisher. It does not wait for the broker: the c
 func (p *Publisher) Close(ctx context.Context) error
 ```
 
-Close stops accepting notifications and waits until those that are queued have reached the broker, or until ctx ends, whichever is first. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
+Close stops accepting notifications and waits until those that are queued have reached the broker, or until ctx ends, whichever is first. When ctx ends first, what is queued and a PUBLISH waiting for its acknowledgement are given up, and Close returns ctx.Err() once the Publisher has stopped or is held by a callback of the application (the Metrics, the Logger's handler). Close does not wait for such a callback: it is abandoned, and the Publisher, once it returns, publishes nothing more and stops. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
 
 Close may also be called from the Metrics callbacks and the Logger's handler. On a goroutine of the Publisher, which it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Publisher goes on, once that callback has returned, until what is queued has reached the broker or ctx has ended, as it does for a Close on another goroutine. OnDropped for a full queue, and its log entry, run on the goroutine that called Publish: a Close there waits.
 

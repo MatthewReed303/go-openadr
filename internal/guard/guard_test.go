@@ -157,3 +157,33 @@ func TestSource(t *testing.T) {
 		t.Errorf("source not the caller: %s", sb.String())
 	}
 }
+
+// Calls counts the goroutines in the application's code and signals each
+// that enters, also one that leaves by runtime.Goexit.
+func TestCalls(t *testing.T) {
+	var c guard.Calls
+	n, entered := c.In()
+	if n != 0 {
+		t.Fatalf("In = %d, want 0", n)
+	}
+	leave := c.Enter()
+	select {
+	case <-entered:
+	default:
+		t.Fatal("Enter did not signal")
+	}
+	if n, _ := c.In(); n != 1 {
+		t.Fatalf("In = %d, want 1", n)
+	}
+	leave()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c.Enter()()
+		runtime.Goexit()
+	}()
+	<-done
+	if n, _ := c.In(); n != 0 {
+		t.Fatalf("In = %d after a Goexit, want 0", n)
+	}
+}

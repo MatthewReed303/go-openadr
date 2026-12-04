@@ -15,9 +15,10 @@ import (
 	openadr "github.com/otfabric/go-openadr"
 )
 
-// A webhook that never answers. Once Close has run out of time, the request
-// on its way is cancelled and the rest of the queue is given up on without
-// a request each: Close does not wait out a Timeout per notification.
+// A webhook that never answers. Once Close has run out of time, it returns,
+// the request on its way is cancelled and the rest of the queue is given up
+// on without a request each: neither Close nor the give-up waits out a
+// Timeout per notification.
 func TestCloseDoesNotSendWhatIsQueued(t *testing.T) {
 	release := make(chan struct{})
 	var requests atomic.Int64
@@ -31,12 +32,16 @@ func TestCloseDoesNotSendWhatIsQueued(t *testing.T) {
 	defer srv.Close()
 	defer close(release)
 
-	var closed atomic.Int64
+	var closed, given atomic.Int64
+	all := make(chan struct{})
 	s := NewSender(SenderConfig{AllowInsecure: true, Queue: 64, Workers: 1, Timeout: time.Minute})
 	for range 20 {
 		s.SendConfirmed(srv.URL, "", []byte("n"), func(err error) {
 			if errors.Is(err, openadr.ErrClosed) {
 				closed.Add(1)
+			}
+			if given.Add(1) == 20 {
+				close(all)
 			}
 		})
 	}
@@ -49,6 +54,7 @@ func TestCloseDoesNotSendWhatIsQueued(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("Close took %v", took)
 	}
+	within(t, "the give-up of the queue", all)
 	if n := requests.Load(); n > 1 {
 		t.Errorf("%d requests after Close gave up, want at most the one on its way", n)
 	}
