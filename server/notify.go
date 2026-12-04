@@ -37,25 +37,138 @@ type subject struct {
 	id, venID string
 }
 
+// notifies says the VTN has a way to notify.
+func (s *Server) notifies() bool {
+	return s.mqtt != nil || s.webhooks != nil || s.sockets != nil
+}
+
 // notify tells the subscribers that may see the object what happened to it.
 // A subscriber is notified of what a search of its own would show it: the
 // objects of its client, and programs and events by the rules for targets,
 // with the targets of the subscription in the place of those of a search.
 //
+// The notifications are prepared on the goroutine of the caller, within
+// Config.NotificationTimeout (see prep), and handed in with tk, the ticket
+// of the write: they are handed over in the order of the object's writes
+// (see tickets). A read has no ticket (nil): its notifications are handed
+// over at once.
+//
 // It runs after the write has succeeded and cannot fail the request.
-func (s *Server) notify(ctx context.Context, op openadr.Operation, sub subject) {
-	// The write is done: what follows no longer depends on the client
-	// staying connected.
-	ctx = context.WithoutCancel(ctx)
+func (s *Server) notify(ctx context.Context, tk *ticket, op openadr.Operation, sub subject) {
+	s.notifyOf(ctx, tk, op, sub.kind, func(context.Context) subject { return sub }, false)
+}
+
+// notifyOf is notify for the subject describe returns. When reads says
+// describe reads the store, it is called within the bound of the
+// preparation.
+func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation, kind openadr.ObjectType, describe func(context.Context) subject, reads bool) {
+	var work []func()
+	// Handed in whatever happens: the writes after this one wait for it.
+	defer func() { s.handIn(tk, work) }()
+	if !s.notifies() {
+		return
+	}
+	p, cancel := s.newPrep(ctx)
+	defer cancel()
+	var sub subject
+	if reads {
+		var err error
+		if sub, err = read(p, "Store", func(ctx context.Context) (subject, error) { return describe(ctx), nil }); err != nil {
+			s.logNotify(subject{kind: kind}, err)
+			return
+		}
+	} else {
+		sub = describe(p.ctx)
+	}
 	// The MQTT binding has topics for what changes an object, and none
 	// for a read.
 	if s.mqtt != nil && op != openadr.OperationRead {
-		s.publish(ctx, op, sub)
+		p.publish(op, sub)
 	}
-	if s.webhooks == nil && s.sockets == nil {
-		return
+	if s.webhooks != nil || s.sockets != nil {
+		p.subscribers(op, sub)
 	}
-	records, err := s.store.Subscriptions().List(ctx, storage.SubscriptionFilter{})
+	work = p.work
+}
+
+// prep is the preparation of the notifications of one operation: what it
+// reads of the store and the decisions of the Authorizer, each on a
+// goroutine of its own and all within Config.NotificationTimeout, after
+// which they are given up (ServerStats.AbandonedCalls): a notification
+// whose decision did not come in time is not sent
+// (ServerStats.NotificationsUndecided). work collects the hand-offs of the
+// notifications to the mechanisms, which tickets order.
+type prep struct {
+	s    *Server
+	ctx  context.Context
+	work []func()
+}
+
+// newPrep starts a preparation for an operation whose request has ctx: it
+// does not end with the request, which is answered.
+func (s *Server) newPrep(ctx context.Context) (*prep, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.notifyTimeout)
+	return &prep{s: s, ctx: ctx}, cancel
+}
+
+// errPrepTimeout is the error of a read of a preparation that did not
+// return within Config.NotificationTimeout.
+var errPrepTimeout = errors.New("server: the store did not answer within the bound of the preparation of notifications")
+
+// read calls f, which reads the store, on a goroutine of its own, until
+// the preparation runs out of time. One that does not return normally is
+// logged and fails with its Failure; one that does not return in time is
+// abandoned and counted, and fails with errPrepTimeout.
+func read[T any](p *prep, callback string, f func(ctx context.Context) (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	r, fail, ok := guard.Within(p.ctx, callback, func() result {
+		v, err := f(p.ctx)
+		return result{v, err}
+	})
+	switch {
+	case fail != nil:
+		p.s.logger.Report(fail)
+		return r.v, fail
+	case !ok:
+		p.s.stats.abandoned.Add(1)
+		return r.v, errPrepTimeout
+	}
+	return r.v, r.err
+}
+
+// allowed is notificationAllowed within the bound of the preparation: a
+// decision that does not come in time refuses, and is counted.
+func (p *prep) allowed(clientID string, readsAll bool, sub subject, body []byte, nd NotificationDecision) bool {
+	s := p.s
+	if s.authorizer == nil {
+		return true
+	}
+	// decide reports a decision that comes after p.ctx ended as ended.
+	ok, fail, returned := guard.Within(p.ctx, "Config.Authorizer", func() bool {
+		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd)
+	})
+	switch {
+	case fail != nil:
+		s.logger.Report(fail)
+		return false
+	case !returned:
+		s.stats.abandoned.Add(1)
+		s.stats.undecided.Add(1)
+		return false
+	}
+	return ok
+}
+
+// subscribers prepares the notifications of the subscriptions to webhooks
+// and WebSockets.
+func (p *prep) subscribers(op openadr.Operation, sub subject) {
+	s := p.s
+	records, err := read(p, "Store", func(ctx context.Context) ([]storage.SubscriptionRecord, error) {
+		return s.store.Subscriptions().List(ctx, storage.SubscriptionFilter{})
+	})
 	if err != nil {
 		s.logNotify(sub, err)
 		return
@@ -82,7 +195,7 @@ func (s *Server) notify(ctx context.Context, op openadr.Operation, sub subject) 
 			if !view.all && view.filtered {
 				granted, ok := grants[rec.ClientID]
 				if !ok {
-					if granted, err = s.grantedTargets(ctx, rec.ClientID); err != nil {
+					if granted, err = p.granted(rec.ClientID); err != nil {
 						s.logNotify(sub, err)
 						continue
 					}
@@ -111,23 +224,32 @@ func (s *Server) notify(ctx context.Context, op openadr.Operation, sub subject) 
 		for _, oo := range matching {
 			switch {
 			case sent[oo.CallbackURL]:
-			case !s.notificationAllowed(ctx, rec.ClientID, rec.ReadsAll, sub, body, notificationOf(op, rec.ID, oo)):
+			case !p.allowed(rec.ClientID, rec.ReadsAll, sub, body, notificationOf(op, rec.ID, oo)):
 				// Refused: this one is not sent, the others are asked
 				// about on their own.
 			case oo.Mechanism == openadr.MechanismWebSocket:
 				if s.sockets != nil {
-					s.sockets.send(rec.ClientID, body, func() { s.notified(MechanismWebSocket, sub, op) })
+					client := rec.ClientID
+					p.work = append(p.work, func() {
+						s.sockets.send(client, body, func() { s.notified(MechanismWebSocket, sub, op) })
+					})
 				}
 			case s.webhooks != nil:
-				// Counted before it is handed over: a receiver is never
-				// ahead of the metrics.
-				s.notified(MechanismWebhook, sub, op)
+				owner, subscriptionID, url, token := rec.ClientID, rec.ID, oo.CallbackURL, oo.BearerToken
 				if s.outbox != nil {
-					s.outbox.add(ctx, rec.ID, oo.CallbackURL, oo.BearerToken, body)
+					// The delivery's ID and time are the write's.
+					meta, merr := s.created()
+					p.work = append(p.work, func() {
+						// Counted before it is handed over: a receiver
+						// is never ahead of the metrics.
+						s.notified(MechanismWebhook, sub, op)
+						s.outbox.add(owner, subscriptionID, url, token, body, meta, merr)
+					})
 				} else {
-					// On a goroutine of its own: a sender that does not
-					// return normally costs this notification only.
-					s.logger.CallIsolated("WebhookSender.Send", func() { s.webhooks.Send(oo.CallbackURL, oo.BearerToken, body) })
+					p.work = append(p.work, func() {
+						s.notified(MechanismWebhook, sub, op)
+						s.sendWebhook(owner, url, token, body)
+					})
 				}
 			}
 			// The callback URL of a WebSocket entry is empty.
@@ -135,6 +257,33 @@ func (s *Server) notify(ctx context.Context, op openadr.Operation, sub subject) 
 		}
 	}
 }
+
+// granted is grantedTargets within the bound of the preparation.
+func (p *prep) granted(clientID string) ([]string, error) {
+	return read(p, "Store", func(ctx context.Context) ([]string, error) { return p.s.grantedTargets(ctx, clientID) })
+}
+
+// ownedSender is a WebhookSender that keeps the notifications of each
+// client apart, so that one client's webhooks cannot hold up another's.
+// When Config.Webhooks implements it, every notification is handed to it
+// with SendFor, and owner is the client ID of the subscription.
+type ownedSender interface {
+	SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
+}
+
+// sendWebhook hands a notification to the sender, without an outbox. On a
+// goroutine of its own: a sender that does not return normally costs this
+// notification only.
+func (s *Server) sendWebhook(owner, url, token string, body []byte) {
+	if s.owned != nil {
+		s.logger.CallIsolated("WebhookSender.SendFor", func() { s.owned.SendFor(owner, url, token, body, ignoreResult) })
+		return
+	}
+	s.logger.CallIsolated("WebhookSender.Send", func() { s.webhooks.Send(url, token, body) })
+}
+
+// ignoreResult is the done function of a notification nobody waits for.
+func ignoreResult(error) {}
 
 // notificationOf describes, for an Authorizer, the notification of a
 // subscription entry.
@@ -289,7 +438,7 @@ func (s *Server) getSubscription(w http.ResponseWriter, r *http.Request, id auth
 		return
 	}
 	if s.reads {
-		s.notify(r.Context(), openadr.OperationRead, subscriptionSubject(rec.Subscription))
+		s.notify(r.Context(), nil, openadr.OperationRead, subscriptionSubject(rec.Subscription))
 	}
 	writeObject(s, w, r, http.StatusOK, s.codec.Subscriptions, rec.Subscription)
 }
@@ -321,7 +470,6 @@ func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, id a
 		s.fail(w, r, err)
 		return
 	}
-	s.notify(r.Context(), openadr.OperationCreate, subscriptionSubject(sub))
 	writeObject(s, w, r, http.StatusCreated, s.codec.Subscriptions, sub)
 }
 
@@ -347,11 +495,16 @@ func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request, id a
 	}
 	sub.Metadata = s.modified(old.Metadata)
 	rec := storage.SubscriptionRecord{Subscription: sub, ReadsAll: old.ReadsAll}
-	if err := s.store.Subscriptions().Update(r.Context(), rec); err != nil {
+	key := objectKey(openadr.ObjectSubscription, old.ID)
+	err = s.writeReserved(r.Context(), []string{key}, key, func(ctx context.Context) error {
+		return s.store.Subscriptions().Update(ctx, rec)
+	}, func(ctx context.Context, tk *ticket) {
+		s.notify(ctx, tk, openadr.OperationUpdate, subscriptionSubject(sub))
+	})
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.notify(r.Context(), openadr.OperationUpdate, subscriptionSubject(sub))
 	writeObject(s, w, r, http.StatusOK, s.codec.Subscriptions, sub)
 }
 
@@ -360,15 +513,22 @@ func (s *Server) deleteSubscription(w http.ResponseWriter, r *http.Request, id a
 	if err == nil && !s.authorize(w, r, id, openadr.ObjectSubscription, rec.ID, s.subscriptionCopy(rec.Subscription)) {
 		return
 	}
+	var gone storage.SubscriptionRecord
 	if err == nil {
-		rec, err = s.store.Subscriptions().Delete(r.Context(), rec.ID)
+		key := objectKey(openadr.ObjectSubscription, rec.ID)
+		err = s.writeReserved(r.Context(), []string{key}, key, func(ctx context.Context) error {
+			var err error
+			gone, err = s.store.Subscriptions().Delete(ctx, rec.ID)
+			return err
+		}, func(ctx context.Context, tk *ticket) {
+			s.notify(ctx, tk, openadr.OperationDelete, subscriptionSubject(gone.Subscription))
+		})
 	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.notify(r.Context(), openadr.OperationDelete, subscriptionSubject(rec.Subscription))
-	writeObject(s, w, r, http.StatusOK, s.codec.Subscriptions, rec.Subscription)
+	writeObject(s, w, r, http.StatusOK, s.codec.Subscriptions, gone.Subscription)
 }
 
 func (s *Server) listSubscriptions(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -415,7 +575,7 @@ func (s *Server) listSubscriptions(w http.ResponseWriter, r *http.Request, id au
 	}
 	if s.reads {
 		for _, sub := range paginate(out, pg) {
-			s.notify(r.Context(), openadr.OperationRead, subscriptionSubject(sub))
+			s.notify(r.Context(), nil, openadr.OperationRead, subscriptionSubject(sub))
 		}
 	}
 	writeList(s, w, r, s.codec.Subscriptions, out, pg)
@@ -427,20 +587,22 @@ func (s *Server) subscriptionCopy(sub openadr.Subscription) func() any {
 }
 
 // storeSubscription creates rec, within the client's limit of
-// subscriptions.
+// subscriptions, and notifies of it.
 func (s *Server) storeSubscription(ctx context.Context, rec storage.SubscriptionRecord) error {
 	q := quota{max: s.limits.subscriptions, noun: "subscriptions", count: counter(s.store.Subscriptions(),
 		func(c string) storage.SubscriptionFilter { return storage.SubscriptionFilter{ClientID: c} })}
-	if q.max <= 0 {
+	var keys []string
+	if q.max > 0 {
+		keys = []string{quotaKey(q.noun, rec.ClientID)}
+	}
+	return s.writeReserved(ctx, keys, objectKey(openadr.ObjectSubscription, rec.ID), func(ctx context.Context) error {
+		if q.max > 0 {
+			if err := q.admit(ctx, rec.ClientID); err != nil {
+				return err
+			}
+		}
 		return s.store.Subscriptions().Create(ctx, rec)
-	}
-	release, err := s.reserved.reserve(ctx, []string{quotaKey(q.noun, rec.ClientID)})
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := q.admit(ctx, rec.ClientID); err != nil {
-		return err
-	}
-	return s.store.Subscriptions().Create(ctx, rec)
+	}, func(ctx context.Context, tk *ticket) {
+		s.notify(ctx, tk, openadr.OperationCreate, subscriptionSubject(rec.Subscription))
+	})
 }

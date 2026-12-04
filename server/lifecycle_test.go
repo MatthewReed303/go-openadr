@@ -210,6 +210,7 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 
 	inNext := func() bool { return calledFrom("server.(*outbox).next") && !calledFrom("server.(*outbox).confirmed") }
 	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
+	inAge := func() bool { return calledFrom("server.(*outbox).old.func1") }
 	reported := map[string]int{}
 	for i, site := range []struct {
 		arm, callback string
@@ -220,7 +221,9 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 		{"SendConfirmed", "ConfirmingSender.SendConfirmed", nil, 1},
 		{"Deliveries", "Outbox.Deliveries", inNext, 1},
 		{"Get", "Store.Subscriptions", inNext, 1},
-		{"Now", "Config.Now", inNext, 1},
+		// Config.Now is called on a goroutine of its own, from the check
+		// of a notification's age.
+		{"Now", "Config.Now", inAge, 1},
 		// Delivered, and not forgotten: delivered again.
 		{"RemoveDelivery", "Outbox.RemoveDelivery", inConfirmed, 2},
 	} {
@@ -235,7 +238,7 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 	}
 
 	// The loop's own reading of the outbox.
-	a.arm("Deliveries", func() bool { return calledFrom("server.(*outbox).run") })
+	a.arm("Deliveries", func() bool { return calledFrom("server.(*outbox).round") })
 	h.WaitFailures(t, "Outbox.Deliveries", 2)
 
 	// A notification whose subscription is gone, given up and not
@@ -294,7 +297,8 @@ func TestOutboxCallsThatGoexit(t *testing.T) {
 	}
 	inNext := func() bool { return calledFrom("server.(*outbox).next") && !calledFrom("server.(*outbox).confirmed") }
 	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
-	inRun := func() bool { return calledFrom("server.(*outbox).run") }
+	inAge := func() bool { return calledFrom("server.(*outbox).old.func1") }
+	inRound := func() bool { return calledFrom("server.(*outbox).round") }
 	for i, site := range []struct {
 		arm  string
 		when func() bool
@@ -304,9 +308,9 @@ func TestOutboxCallsThatGoexit(t *testing.T) {
 		{"SendConfirmed", nil, false},
 		{"Deliveries", inNext, false},
 		{"Get", inNext, false},
-		{"Now", inNext, false},
+		{"Now", inAge, false},
 		{"RemoveDelivery", inConfirmed, false},
-		{"Deliveries", inRun, true},
+		{"Deliveries", inRound, true},
 	} {
 		a.arm(site.arm, site.when)
 		hit := func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.name == "" }
@@ -319,6 +323,11 @@ func TestOutboxCallsThatGoexit(t *testing.T) {
 		// On a goroutine of its own: a site on the request's path ends it.
 		go call(vtn, "POST", "/events", "bl", `{"programID":"`+programID+`","eventName":"`+name+`"}`)
 		delivered(name)
+		// The sender's answer is taken up on the goroutine of the outbox,
+		// after the sender has returned.
+		for deadline := time.Now().Add(10 * time.Second); !hit() && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
 		if !hit() {
 			t.Errorf("%s: %s was not called there", name, site.arm)
 		}

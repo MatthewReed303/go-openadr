@@ -112,13 +112,15 @@ func (s *Server) mqttRoutes(op func(method, path, scope string, h handler)) {
 	op("GET", root+"vens/{id}/resources", auth.ScopeReadVENObjects, ven("/resources", true))
 }
 
-// publish sends what happened to an object to the topics it belongs on.
-func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject) {
+// publish prepares what happened to an object for the topics it belongs
+// on.
+func (p *prep) publish(op openadr.Operation, sub subject) {
+	s := p.s
 	verb := "/" + strings.ToLower(string(op))
 	prefix := s.mqtt.TopicPrefix
-	// send publishes to a topic; ven is the ven whose topic it is, and nil
-	// for a topic of Business Logic, about which the Authorizer is not
-	// asked: the VTN does not know who reads it.
+	// send prepares a message to a topic; ven is the ven whose topic it is,
+	// and nil for a topic of Business Logic, about which the Authorizer is
+	// not asked: the VTN does not know who reads it.
 	send := func(topic string, shown []string, ven *openadr.VEN) {
 		body, err := s.codec.MarshalNotification(openadr.Notification{
 			ObjectType: sub.kind, Operation: op, Object: sub.object(shown), Targets: shown,
@@ -127,12 +129,14 @@ func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject)
 			s.logNotify(sub, err)
 			return
 		}
-		if ven != nil && !s.notificationAllowed(ctx, ven.ClientID, false, sub, body,
+		if ven != nil && !p.allowed(ven.ClientID, false, sub, body,
 			NotificationDecision{Operation: op, Mechanism: MechanismMQTT, Topic: prefix + topic, VENID: ven.ID}) {
 			return
 		}
-		s.notified(MechanismMQTT, sub, op)
-		s.logger.CallIsolated("MQTTPublisher.Publish", func() { s.mqtt.Publisher.Publish(prefix+topic, body) })
+		p.work = append(p.work, func() {
+			s.notified(MechanismMQTT, sub, op)
+			s.logger.CallIsolated("MQTTPublisher.Publish", func() { s.mqtt.Publisher.Publish(prefix+topic, body) })
+		})
 	}
 	single := op != openadr.OperationCreate // an object has no topic for its own creation
 
@@ -142,11 +146,11 @@ func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject)
 		if single {
 			send("programs/"+sub.id+verb, sub.targets, nil)
 		}
-		s.publishToVENs(ctx, sub, "/programs"+verb, send)
+		p.publishToVENs(sub, "/programs"+verb, send)
 	case openadr.ObjectEvent:
 		send("events"+verb, sub.targets, nil)
 		send("programs/"+sub.programID+"/events"+verb, sub.targets, nil)
-		s.publishToVENs(ctx, sub, "/events"+verb, send)
+		p.publishToVENs(sub, "/events"+verb, send)
 	case openadr.ObjectReport:
 		send("reports"+verb, nil, nil)
 	case openadr.ObjectSubscription:
@@ -158,7 +162,7 @@ func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject)
 		}
 	case openadr.ObjectResource:
 		send("resources"+verb, nil, nil)
-		send("vens/"+sub.venID+"/resources"+verb, nil, s.venOf(ctx, sub.venID))
+		send("vens/"+sub.venID+"/resources"+verb, nil, p.venOf(sub.venID))
 	case openadr.ObjectResourceGroup:
 		// Not of OpenADR 3.1.0, which has no topic for it: nobody is
 		// notified of resource groups.
@@ -167,32 +171,34 @@ func (s *Server) publish(ctx context.Context, op openadr.Operation, sub subject)
 
 // venOf returns the ven with the ID, for an Authorizer: what is known of
 // it when it cannot be read, and nil without an Authorizer.
-func (s *Server) venOf(ctx context.Context, venID string) *openadr.VEN {
-	if s.authorizer == nil {
+func (p *prep) venOf(venID string) *openadr.VEN {
+	if p.s.authorizer == nil {
 		return nil
 	}
-	v, err := s.store.VENs().Get(ctx, venID)
+	v, err := read(p, "Store", func(ctx context.Context) (openadr.VEN, error) { return p.s.store.VENs().Get(ctx, venID) })
 	if err != nil {
 		v = openadr.VEN{Metadata: openadr.Metadata{ID: venID}}
 	}
 	return &v
 }
 
-// publishToVENs sends a program or event to the topic of every ven that
-// may see it: an object without targets to all of them, one with targets to
-// those that were granted one of them, showing those.
-func (s *Server) publishToVENs(ctx context.Context, sub subject, suffix string, send func(topic string, shown []string, ven *openadr.VEN)) {
-	vens, err := s.store.VENs().List(ctx, storage.VENFilter{})
+// publishToVENs prepares a program or event for the topic of every ven that
+// may see it: an object without targets for all of them, one with targets
+// for those that were granted one of them, showing those.
+func (p *prep) publishToVENs(sub subject, suffix string, send func(topic string, shown []string, ven *openadr.VEN)) {
+	vens, err := read(p, "Store", func(ctx context.Context) ([]openadr.VEN, error) {
+		return p.s.store.VENs().List(ctx, storage.VENFilter{})
+	})
 	if err != nil {
-		s.logNotify(sub, err)
+		p.s.logNotify(sub, err)
 		return
 	}
 	grants := map[string][]string{}
 	for _, v := range vens {
 		granted, ok := grants[v.ClientID]
 		if !ok {
-			if granted, err = s.grantedTargets(ctx, v.ClientID); err != nil {
-				s.logNotify(sub, err)
+			if granted, err = p.granted(v.ClientID); err != nil {
+				p.s.logNotify(sub, err)
 				continue
 			}
 			grants[v.ClientID] = granted

@@ -144,8 +144,12 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 		t.Errorf("another client's notification was not recorded: %d pending", n)
 	}
 
-	// Delivered, they make room.
-	sender.confirmAll()
+	// Delivered, they make room. The confirmations are taken up on the
+	// goroutine of the outbox, which hands over the next of each URL then.
+	for deadline := time.Now().Add(10 * time.Second); pending(t, file) != 0 && time.Now().Before(deadline); {
+		sender.confirmAll()
+		time.Sleep(time.Millisecond)
+	}
 	if n := pending(t, file); n != 0 {
 		t.Fatalf("%d notifications are still recorded after all were confirmed", n)
 	}

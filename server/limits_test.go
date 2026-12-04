@@ -146,10 +146,19 @@ func TestLimitsUnderConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 40 {
 		wg.Go(func() {
-			if _, err := ven.CreateSubscription(ctx, subscription(fmt.Sprint("s", i), "https://x.example/h")); err == nil {
-				created.Add(1)
-			} else if !isLimit(err, "subscriptions") {
-				t.Errorf("subscription %d: %v", i, err)
+			for {
+				_, err := ven.CreateSubscription(ctx, subscription(fmt.Sprint("s", i), "https://x.example/h"))
+				switch {
+				case err == nil:
+					created.Add(1)
+				case errors.Is(err, openadr.ErrUnavailable):
+					// More than 16 writes waited for the client's quota:
+					// this one was refused at once, and is tried again.
+					continue
+				case !isLimit(err, "subscriptions"):
+					t.Errorf("subscription %d: %v", i, err)
+				}
+				return
 			}
 		})
 	}
