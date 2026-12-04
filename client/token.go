@@ -14,6 +14,7 @@ import (
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
+	"github.com/otfabric/go-openadr/internal/guard"
 )
 
 // TokenSource supplies the bearer token for a request. Implementations
@@ -88,15 +89,32 @@ type credentialSource struct {
 	creds Credentials
 	core  *core
 
-	// mu serializes token requests: concurrent callers wait for one fetch
-	// instead of each starting their own.
+	// mu guards the fields below; it is never held across a request.
 	mu       sync.Mutex
 	tokenURL string
 	token    string
 	// expires is zero for a token without a stated lifetime, which is used
 	// until the VTN rejects it.
 	expires time.Time
+	// fetching is the fetch on its way, nil when there is none: callers
+	// that need a token while it runs wait for it, each only as long as
+	// its own context lets it, instead of starting one of their own.
+	fetching *tokenFetch
 }
+
+// tokenFetch is one request for a token, shared by the callers that wait
+// for it. token and err are set before done is closed.
+type tokenFetch struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// tokenFetchTimeout bounds one fetch of a token (discovery and the token
+// request), whatever the contexts of the callers waiting for it: it is
+// not tied to any one of them, so that a caller that gives up does not
+// fail the others.
+const tokenFetchTimeout = 30 * time.Second
 
 func newCredentialSource(creds Credentials, c *core) (*credentialSource, error) {
 	if creds.ClientID == "" || creds.ClientSecret == "" {
@@ -153,16 +171,65 @@ func (e *expiresIn) UnmarshalJSON(b []byte) error {
 
 func (s *credentialSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.token != "" && (s.expires.IsZero() || time.Now().Before(s.expires)) {
-		return s.token, nil
+		token := s.token
+		s.mu.Unlock()
+		return token, nil
 	}
-	if s.tokenURL == "" {
-		discovered, err := s.discover(ctx)
-		if err != nil {
-			return "", err
-		}
+	f := s.fetching
+	if f == nil {
+		f = &tokenFetch{done: make(chan struct{})}
+		s.fetching = f
+		go s.run(context.WithoutCancel(ctx), f)
+	}
+	s.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.token, f.err
+	case <-ctx.Done():
+		return "", transportError(ctx, ctx.Err())
+	}
+}
+
+// run makes the fetch f on a goroutine of its own and hands its outcome
+// to everyone waiting for it. A transport of the application that panics
+// or calls runtime.Goexit fails the fetch, and the next caller fetches
+// again.
+func (s *credentialSource) run(ctx context.Context, f *tokenFetch) {
+	ctx, cancel := context.WithTimeout(ctx, tokenFetchTimeout)
+	defer cancel()
+	s.mu.Lock()
+	tokenURL := s.tokenURL
+	s.mu.Unlock()
+	var token, discovered string
+	var expires time.Time
+	err := errors.New("client: the token request did not return normally")
+	if fail := guard.Isolate("Config.HTTPClient", func() {
+		token, expires, discovered, err = s.fetch(ctx, tokenURL)
+	}); fail != nil {
+		err = fmt.Errorf("client: the token request did not return normally: %v", fail.Value())
+	}
+	s.mu.Lock()
+	if discovered != "" {
 		s.tokenURL = discovered
+	}
+	if err == nil {
+		s.token, s.expires = token, expires
+	}
+	s.fetching = nil
+	s.mu.Unlock()
+	f.token, f.err = token, err
+	close(f.done)
+}
+
+// fetch discovers the token endpoint when tokenURL is empty, and asks it
+// for a token. discovered is the endpoint it discovered, if it did.
+func (s *credentialSource) fetch(ctx context.Context, tokenURL string) (token string, expires time.Time, discovered string, err error) {
+	if tokenURL == "" {
+		if discovered, err = s.discover(ctx); err != nil {
+			return "", time.Time{}, "", err
+		}
+		tokenURL = discovered
 	}
 
 	form := url.Values{
@@ -173,9 +240,9 @@ func (s *credentialSource) Token(ctx context.Context) (string, error) {
 	if len(s.creds.Scopes) > 0 {
 		form.Set("scope", strings.Join(s.creds.Scopes, " "))
 	}
-	body, status, _, err := s.core.roundTrip(ctx, http.MethodPost, s.tokenURL, "", "application/x-www-form-urlencoded", []byte(form.Encode()))
+	body, status, _, err := s.core.roundTrip(ctx, http.MethodPost, tokenURL, "", "application/x-www-form-urlencoded", []byte(form.Encode()))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, discovered, err
 	}
 	var resp struct {
 		AccessToken      string    `json:"access_token"`
@@ -187,19 +254,18 @@ func (s *credentialSource) Token(ctx context.Context) (string, error) {
 	// The body of an error response is not always JSON; the status decides.
 	decodeErr := json.Unmarshal(body, &resp)
 	if status != http.StatusOK {
-		return "", &TokenError{StatusCode: status, Code: resp.Error, Description: resp.ErrorDescription}
+		return "", time.Time{}, discovered, &TokenError{StatusCode: status, Code: resp.Error, Description: resp.ErrorDescription}
 	}
 	if decodeErr != nil || resp.AccessToken == "" {
-		return "", fmt.Errorf("%w: the token endpoint answered 200 without an access_token", openadr.ErrProtocol)
+		return "", time.Time{}, discovered, fmt.Errorf("%w: the token endpoint answered 200 without an access_token", openadr.ErrProtocol)
 	}
 	if !strings.EqualFold(resp.TokenType, "Bearer") {
-		return "", fmt.Errorf("%w: the token endpoint issued a %q token, not a bearer token", openadr.ErrProtocol, resp.TokenType)
+		return "", time.Time{}, discovered, fmt.Errorf("%w: the token endpoint issued a %q token, not a bearer token", openadr.ErrProtocol, resp.TokenType)
 	}
-	s.token, s.expires = resp.AccessToken, time.Time{}
 	if resp.ExpiresIn > 0 {
-		s.expires = time.Now().Add(tokenLifetime(float64(resp.ExpiresIn)))
+		expires = time.Now().Add(tokenLifetime(float64(resp.ExpiresIn)))
 	}
-	return s.token, nil
+	return resp.AccessToken, expires, discovered, nil
 }
 
 // Invalidate drops the cached token if it is the one the VTN rejected.
