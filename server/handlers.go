@@ -382,6 +382,9 @@ func (s *Server) resources() kind[openadr.Resource, storage.ResourceFilter] {
 		subject: func(_ context.Context, res openadr.Resource) subject {
 			return subject{kind: openadr.ObjectResource, id: res.ID, venID: res.VENID, owner: res.ClientID, object: func([]string) any { return res }}
 		},
+		parents: func(res openadr.Resource) []string {
+			return []string{objectKey(openadr.ObjectVEN, res.VENID)}
+		},
 	}
 }
 

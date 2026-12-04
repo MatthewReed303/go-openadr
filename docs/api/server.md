@@ -584,12 +584,8 @@ type Server struct {
 
 	// The optional extensions of metrics, nil when it has not got them.
 
-	// creating is held while a create that is limited by Limits counts
-	// what the client keeps and stores the new object.
-
-	// writing is held while an object is created, replaced or deleted
-	// through kind, from the first look at the store to the write, and is
-	// taken before creating.
+	// reserved are the reservations of the writes in progress; see
+	// reservations.
 
 	// tracking says requests are recorded while they are served, for
 	// their RequestReport and the IDs of their decisions; requests counts

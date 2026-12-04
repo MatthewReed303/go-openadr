@@ -46,6 +46,14 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   default) and on the `mqtt.Publisher`'s one publishing goroutine: one that
   blocks holds that worker, or every MQTT publish. `Close(ctx)` returns
   when ctx ends and abandons such a callback; it does not end it.
+- A store call that does not return holds the goroutine of its request and
+  what that write reserved (the object, the ven of a resource, the quota
+  of a client) until it returns. A write that needs one of those waits as
+  long as its request's context lets it; `net/http` gives a request no
+  deadline of its own, so bound it with `http.Server`'s timeouts or a
+  deadline in middleware. Without a `storage.Conditional` collection, a
+  write whose context ended in the store with its outcome unknown can
+  still be applied by the store after a later write.
 - `client.Each` stops at a VTN that returns the same full page again, which
   means it ignores `skip`. A VTN that keeps returning full pages of new
   objects is not told apart from a long result: end it with the context or

@@ -69,6 +69,20 @@ Collection stores objects of one type under their Metadata.ID, which the caller 
 
 Values are shared between the caller and the store: neither side modifies a value, or anything it points to, after handing it over.
 
+### type Conditional
+
+```go
+type Conditional[T any] interface {
+	// UpdateIf is Update, done only if the stored object's
+	// Metadata.Modified equals modified. Otherwise it returns a
+	// *ConstraintError, or openadr.ErrNotFound if there is no object with
+	// v's ID.
+	UpdateIf(ctx context.Context, v T, modified time.Time) error
+}
+```
+
+Conditional is an optional extension of Collection for a store that can make an update depend on what it holds. When a collection has it, the VTN replaces an object with UpdateIf, giving the Metadata.Modified of the object as it read it, instead of Update. A write that came in between, from another VTN on the same store or one whose outcome the VTN did not learn because its context ended in the store, then makes the update fail instead of being overwritten. Memory and File implement it.
+
 ### type ConstraintError
 
 ```go
@@ -471,6 +485,8 @@ A Store enforces what has to be decided atomically with a write:
   - the children of a resource group exist, and a resource or resource group that is deleted leaves the groups it was a child of.
 
 A violation is reported as a \*ConstraintError. Reports outlive the event they refer to, and subscriptions the program they name: such a subscription may still be updated as long as it keeps its programID, and a store that is reopened holds it as it was.
+
+The VTN calls a store with no lock of its own held, on the goroutine of the request, with the request's context. A write reserves what it reads before it writes and what its write decides, from its first look at the store to the end of its write: the object it replaces or deletes, the VEN of a resource it creates or replaces, and, for a create that server.Limits counts, the quota of that client for that kind. Writes whose reservations differ reach the store at the same time; a write that needs a reservation another holds waits for it as long as its request's context lets it, and is then answered 503. So a store call that blocks holds its own request and what that write reserved, and no other write. A store may call the VTN, also to write, but not to write what the write in progress reserved: that waits for it until its own context ends. A collection that is Conditional is updated with UpdateIf.
 
 ### type SubscriptionFilter
 

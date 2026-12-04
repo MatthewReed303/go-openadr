@@ -434,8 +434,11 @@ func (s *Server) storeSubscription(ctx context.Context, rec storage.Subscription
 	if q.max <= 0 {
 		return s.store.Subscriptions().Create(ctx, rec)
 	}
-	s.creating.Lock()
-	defer s.creating.Unlock()
+	release, err := s.reserved.reserve(ctx, []string{quotaKey(q.noun, rec.ClientID)})
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := q.admit(ctx, rec.ClientID); err != nil {
 		return err
 	}

@@ -37,7 +37,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -230,15 +229,11 @@ type Server struct {
 	socketMetrics SocketMetrics
 	maxBody       int64
 	limits        limits
-	// creating is held while a create that is limited by Limits counts
-	// what the client keeps and stores the new object.
-	creating sync.Mutex
-	// writing is held while an object is created, replaced or deleted
-	// through kind, from the first look at the store to the write, and is
-	// taken before creating.
-	writing sync.Mutex
-	now     func() time.Time
-	mux     *http.ServeMux
+	// reserved are the reservations of the writes in progress; see
+	// reservations.
+	reserved reservations
+	now      func() time.Time
+	mux      *http.ServeMux
 
 	authorizer      Authorizer
 	onAuthorization func(AuthorizationDecision)
