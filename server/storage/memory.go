@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	openadr "github.com/otfabric/go-openadr"
 )
@@ -78,6 +79,8 @@ type collection[T, F any] struct {
 	mu    *sync.RWMutex
 	table *table[T]
 	id    func(T) string
+	// modified returns v's Metadata.Modified, for UpdateIf.
+	modified func(T) time.Time
 	// check validates a create, or an update of old; nil if there is nothing
 	// to check.
 	check func(v T, old *T) error
@@ -119,10 +122,26 @@ func (c collection[T, F]) Get(_ context.Context, id string) (T, error) {
 func (c collection[T, F]) Update(_ context.Context, v T) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.update(v, nil)
+}
+
+// UpdateIf implements Conditional.
+func (c collection[T, F]) UpdateIf(_ context.Context, v T, modified time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.update(v, &modified)
+}
+
+// update replaces the object with v's ID, if it was last modified at
+// *modified when that is not nil. The caller holds c.mu.
+func (c collection[T, F]) update(v T, modified *time.Time) error {
 	id := c.id(v)
 	old, ok := c.table.byID[id]
 	if !ok {
 		return openadr.ErrNotFound
+	}
+	if modified != nil && !c.modified(old).Equal(*modified) {
+		return conflict("%s was changed since it was read", id)
 	}
 	if c.check != nil {
 		if err := c.check(v, &old); err != nil {
@@ -169,7 +188,8 @@ func (c collection[T, F]) List(_ context.Context, f F) ([]T, error) {
 func (m *Memory) Programs() Collection[openadr.Program, ProgramFilter] {
 	return collection[openadr.Program, ProgramFilter]{
 		mu: &m.mu, table: &m.programs,
-		id: func(p openadr.Program) string { return p.ID },
+		id:       func(p openadr.Program) string { return p.ID },
+		modified: func(p openadr.Program) time.Time { return p.Modified },
 		check: func(p openadr.Program, _ *openadr.Program) error {
 			if m.programs.any(p.ID, func(o openadr.Program) bool { return o.Name == p.Name }) {
 				return conflict("program name %q is in use", p.Name)
@@ -190,7 +210,8 @@ func (m *Memory) Programs() Collection[openadr.Program, ProgramFilter] {
 func (m *Memory) Events() Collection[openadr.Event, EventFilter] {
 	return collection[openadr.Event, EventFilter]{
 		mu: &m.mu, table: &m.events,
-		id: func(e openadr.Event) string { return e.ID },
+		id:       func(e openadr.Event) string { return e.ID },
+		modified: func(e openadr.Event) time.Time { return e.Modified },
 		check: func(e openadr.Event, _ *openadr.Event) error {
 			if _, ok := m.programs.byID[e.ProgramID]; !ok {
 				return conflict("program %s does not exist", e.ProgramID)
@@ -207,7 +228,8 @@ func (m *Memory) Events() Collection[openadr.Event, EventFilter] {
 func (m *Memory) Reports() Collection[openadr.Report, ReportFilter] {
 	return collection[openadr.Report, ReportFilter]{
 		mu: &m.mu, table: &m.reports,
-		id: func(r openadr.Report) string { return r.ID },
+		id:       func(r openadr.Report) string { return r.ID },
+		modified: func(r openadr.Report) time.Time { return r.Modified },
 		check: func(r openadr.Report, old *openadr.Report) error {
 			// A report may be updated after its event has been deleted.
 			if old != nil && old.EventID == r.EventID {
@@ -249,7 +271,8 @@ func (m *Memory) restoreReport(r openadr.Report) error {
 func (m *Memory) VENs() Collection[openadr.VEN, VENFilter] {
 	return collection[openadr.VEN, VENFilter]{
 		mu: &m.mu, table: &m.vens,
-		id: func(v openadr.VEN) string { return v.ID },
+		id:       func(v openadr.VEN) string { return v.ID },
+		modified: func(v openadr.VEN) time.Time { return v.Modified },
 		check: func(v openadr.VEN, _ *openadr.VEN) error {
 			if m.vens.any(v.ID, func(o openadr.VEN) bool { return o.Name == v.Name }) {
 				return conflict("ven name %q is in use", v.Name)
@@ -272,7 +295,8 @@ func (m *Memory) VENs() Collection[openadr.VEN, VENFilter] {
 func (m *Memory) Resources() Collection[openadr.Resource, ResourceFilter] {
 	return collection[openadr.Resource, ResourceFilter]{
 		mu: &m.mu, table: &m.resources,
-		id: func(r openadr.Resource) string { return r.ID },
+		id:       func(r openadr.Resource) string { return r.ID },
+		modified: func(r openadr.Resource) time.Time { return r.Modified },
 		check: func(r openadr.Resource, _ *openadr.Resource) error {
 			if _, ok := m.vens.byID[r.VENID]; !ok {
 				return conflict("ven %s does not exist", r.VENID)
@@ -297,7 +321,8 @@ func (m *Memory) Resources() Collection[openadr.Resource, ResourceFilter] {
 func (m *Memory) Subscriptions() Collection[SubscriptionRecord, SubscriptionFilter] {
 	return collection[SubscriptionRecord, SubscriptionFilter]{
 		mu: &m.mu, table: &m.subscriptions,
-		id: func(s SubscriptionRecord) string { return s.ID },
+		id:       func(s SubscriptionRecord) string { return s.ID },
+		modified: func(s SubscriptionRecord) time.Time { return s.Modified },
 		check: func(s SubscriptionRecord, old *SubscriptionRecord) error {
 			// A subscription that keeps its program may be updated when
 			// the program is gone: deleting a program leaves the
@@ -337,7 +362,8 @@ func (m *Memory) restoreSubscription(s SubscriptionRecord) error {
 func (m *Memory) ResourceGroups() Collection[openadr.ResourceGroup, ResourceGroupFilter] {
 	return collection[openadr.ResourceGroup, ResourceGroupFilter]{
 		mu: &m.mu, table: &m.groups,
-		id: func(g openadr.ResourceGroup) string { return g.ID },
+		id:       func(g openadr.ResourceGroup) string { return g.ID },
+		modified: func(g openadr.ResourceGroup) time.Time { return g.Modified },
 		check: func(g openadr.ResourceGroup, _ *openadr.ResourceGroup) error {
 			for _, c := range g.Children {
 				switch c.Type {

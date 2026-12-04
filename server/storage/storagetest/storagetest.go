@@ -57,6 +57,8 @@ func Run(t *testing.T, cfg Config) {
 	t.Run("Order", func(t *testing.T) { order(t, cfg.New(t)) })
 	t.Run("Concurrency", func(t *testing.T) { concurrency(t, cfg.New(t)) })
 	t.Run("Fidelity", func(t *testing.T) { fidelity(t, cfg) })
+	// A collection that is storage.Conditional is held to that.
+	t.Run("Conditional", func(t *testing.T) { conditional(t, cfg) })
 	// A store that is also an Outbox is held to that too.
 	if _, ok := cfg.New(t).(storage.Outbox); ok {
 		t.Run("Outbox", func(t *testing.T) { outbox(t, cfg) })
@@ -146,6 +148,57 @@ func outbox(t *testing.T, cfg Config) {
 }
 
 func meta(id string) openadr.Metadata { return openadr.Metadata{ID: id} }
+
+// conditional checks UpdateIf on every collection that has it: it
+// replaces an object only while its Modified is the one given, and what it
+// replaced is still so after a reopen.
+func conditional(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	s := cfg.New(t)
+	read := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	at := func(id string, modified time.Time) openadr.Metadata {
+		return openadr.Metadata{ID: id, Created: read, Modified: modified}
+	}
+	must(t, "program", s.Programs().Create(ctx, openadr.Program{Metadata: at("p1", read), Name: "one"}))
+	must(t, "event", s.Events().Create(ctx, openadr.Event{Metadata: at("e1", read), ProgramID: "p1"}))
+	must(t, "report", s.Reports().Create(ctx, openadr.Report{Metadata: at("r1", read), EventID: "e1", ClientID: "c1", ClientName: "n1"}))
+	must(t, "ven", s.VENs().Create(ctx, openadr.VEN{Metadata: at("v1", read), Name: "site", ClientID: "c1"}))
+	must(t, "resource", s.Resources().Create(ctx, openadr.Resource{Metadata: at("x1", read), VENID: "v1", Name: "r", ClientID: "c1"}))
+	must(t, "subscription", s.Subscriptions().Create(ctx, storage.SubscriptionRecord{Subscription: openadr.Subscription{Metadata: at("s1", read), ProgramID: "p1", ClientID: "c1", ClientName: "n1"}}))
+	must(t, "resource group", s.ResourceGroups().Create(ctx, openadr.ResourceGroup{Metadata: at("g1", read), Name: "g"}))
+
+	later := read.Add(time.Minute)
+	updateIf(t, "program", s.Programs(), read, openadr.Program{Metadata: at("p1", later), Name: "one"}, openadr.Program{Metadata: at("nope", later), Name: "x"})
+	updateIf(t, "event", s.Events(), read, openadr.Event{Metadata: at("e1", later), ProgramID: "p1"}, openadr.Event{Metadata: at("nope", later), ProgramID: "p1"})
+	updateIf(t, "report", s.Reports(), read, openadr.Report{Metadata: at("r1", later), EventID: "e1", ClientID: "c1", ClientName: "n1"}, openadr.Report{Metadata: at("nope", later), EventID: "e1"})
+	ven := openadr.VEN{Metadata: at("v1", later), Name: "site", ClientID: "c1"}
+	updateIf(t, "ven", s.VENs(), read, ven, openadr.VEN{Metadata: at("nope", later), Name: "x"})
+	updateIf(t, "resource", s.Resources(), read, openadr.Resource{Metadata: at("x1", later), VENID: "v1", Name: "r", ClientID: "c1"}, openadr.Resource{Metadata: at("nope", later), VENID: "v1", Name: "y"})
+	updateIf(t, "subscription", s.Subscriptions(), read,
+		storage.SubscriptionRecord{Subscription: openadr.Subscription{Metadata: at("s1", later), ProgramID: "p1", ClientID: "c1", ClientName: "n1"}},
+		storage.SubscriptionRecord{Subscription: openadr.Subscription{Metadata: at("nope", later)}})
+	updateIf(t, "resource group", s.ResourceGroups(), read, openadr.ResourceGroup{Metadata: at("g1", later), Name: "g"}, openadr.ResourceGroup{Metadata: at("nope", later), Name: "h"})
+
+	if cfg.Reopen != nil {
+		same(t, "after a reopen", "ven replaced with UpdateIf", ven)(cfg.Reopen(t, s).VENs().Get(ctx, "v1"))
+	}
+}
+
+// updateIf replaces with v an object that was last modified at read:
+// first with another time, which fails, then with read, then with read
+// again, which fails because the object was modified since. missing has
+// an ID that is not in use. A collection that is not Conditional is left
+// out: the VTN updates it with Update.
+func updateIf[T, F any](t *testing.T, what string, c storage.Collection[T, F], read time.Time, v, missing T) {
+	t.Helper()
+	ctx := context.Background()
+	if u, ok := c.(storage.Conditional[T]); ok {
+		conflict(t, what+": UpdateIf with another time", u.UpdateIf(ctx, v, read.Add(time.Second)))
+		must(t, what+": UpdateIf with the time it has", u.UpdateIf(ctx, v, read))
+		conflict(t, what+": UpdateIf with the time it had", u.UpdateIf(ctx, v, read))
+		notFound(t, what+": UpdateIf of an object that is not there", u.UpdateIf(ctx, missing, read))
+	}
+}
 
 func must(t *testing.T, what string, err error) {
 	t.Helper()

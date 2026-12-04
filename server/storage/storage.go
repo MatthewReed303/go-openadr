@@ -33,6 +33,20 @@ import (
 // they refer to, and subscriptions the program they name: such a
 // subscription may still be updated as long as it keeps its programID, and
 // a store that is reopened holds it as it was.
+//
+// The VTN calls a store with no lock of its own held, on the goroutine of
+// the request, with the request's context. A write reserves what it reads
+// before it writes and what its write decides, from its first look at the
+// store to the end of its write: the object it replaces or deletes, the
+// VEN of a resource it creates or replaces, and, for a create that
+// server.Limits counts, the quota of that client for that kind. Writes
+// whose reservations differ reach the store at the same time; a write that
+// needs a reservation another holds waits for it as long as its request's
+// context lets it, and is then answered 503. So a store call that blocks
+// holds its own request and what that write reserved, and no other write.
+// A store may call the VTN, also to write, but not to write what the
+// write in progress reserved: that waits for it until its own context
+// ends. A collection that is Conditional is updated with UpdateIf.
 type Store interface {
 	Programs() Collection[openadr.Program, ProgramFilter]
 	Events() Collection[openadr.Event, EventFilter]
@@ -82,6 +96,22 @@ type Collection[T, F any] interface {
 	// List returns the objects that match every set field of filter, in the
 	// order they were created.
 	List(ctx context.Context, filter F) ([]T, error)
+}
+
+// Conditional is an optional extension of Collection for a store that can
+// make an update depend on what it holds. When a collection has it, the
+// VTN replaces an object with UpdateIf, giving the Metadata.Modified of
+// the object as it read it, instead of Update. A write that came in
+// between, from another VTN on the same store or one whose outcome the
+// VTN did not learn because its context ended in the store, then makes
+// the update fail instead of being overwritten. Memory and File implement
+// it.
+type Conditional[T any] interface {
+	// UpdateIf is Update, done only if the stored object's
+	// Metadata.Modified equals modified. Otherwise it returns a
+	// *ConstraintError, or openadr.ErrNotFound if there is no object with
+	// v's ID.
+	UpdateIf(ctx context.Context, v T, modified time.Time) error
 }
 
 // ProgramFilter selects programs. It has no fields yet: target matching is

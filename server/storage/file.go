@@ -426,6 +426,11 @@ func (c journaled[T, F]) Update(ctx context.Context, v T) error {
 	return c.change("update", "", &v, func() error { return c.inner.Update(ctx, v) })
 }
 
+// UpdateIf implements Conditional.
+func (c journaled[T, F]) UpdateIf(ctx context.Context, v T, modified time.Time) error {
+	return c.change("update", "", &v, func() error { return c.inner.(Conditional[T]).UpdateIf(ctx, v, modified) })
+}
+
 func (c journaled[T, F]) Delete(ctx context.Context, id string) (T, error) {
 	var deleted T
 	err := c.change("delete", id, nil, func() (err error) {

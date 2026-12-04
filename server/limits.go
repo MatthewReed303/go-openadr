@@ -86,8 +86,8 @@ type quota struct {
 }
 
 // admit reports whether the client with the given ID may keep one more.
-// The caller holds Server.creating, so that two creates do not both take
-// the last place.
+// The caller has reserved the quota (quotaKey), so that two creates do
+// not both take the last place.
 func (q quota) admit(ctx context.Context, clientID string) error {
 	if q.max <= 0 || clientID == "" {
 		return nil

@@ -1,13 +1,26 @@
 # go-openadr Releases
 
-## v0.10.1
+## v0.11.0
 
 **Date:** 2026-12-04
 **Previous release:** v0.10.0
 
-A patch release for engineering policy 1.8 (CONC-R02, bounded impact of application code). `webhook.Sender.Close(ctx)` and `mqtt.Publisher.Close(ctx)` keep the contract they document: they return when their context ends, also while a callback of the application blocks. No API changes; no dependency changes; the policy pin stays at 1.7.
+A minor release for engineering policy 1.8 (CONC-R01, application code outside internal locks; CONC-R02, bounded impact of application code). The VTN no longer holds a lock of its own across the application's store: a create, update or delete reserves only what it reads and writes, so a store write that blocks holds its own request and object and no other write. `webhook.Sender.Close(ctx)` and `mqtt.Publisher.Close(ctx)` keep the contract they document: they return when their context ends, also while a callback of the application blocks. One addition (`storage.Conditional`); no dependency changes; the policy pin stays at 1.7.
 
-Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-openadr.md)): OADR-3 (priority P0) is mitigated, not closed: the bounded `Close(ctx)`, which the assessment gives as its first step, is done; the Metrics, done functions and the Logger still run synchronously on the Sender's workers and the Publisher's goroutine, so one that blocks still holds them (the staged move to asynchronous, counted delivery is a later minor). Still open: OADR-1, OADR-2 and the other findings of the assessment.
+Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-openadr.md)): OADR-1 (priority P1) is closed. OADR-3 (priority P0) is mitigated, not closed: the bounded `Close(ctx)`, which the assessment gives as its first step, is done; the Metrics, done functions and the Logger still run synchronously on the Sender's workers and the Publisher's goroutine, so one that blocks still holds them (the staged move to asynchronous, counted delivery is a later minor). Still open: OADR-2 and the other findings of the assessment.
+
+### Breaking
+
+No exported identifier changes or goes. What changes is when the VTN calls the store, for an application whose `storage.Store` relied on it:
+
+- **Store writes of unrelated objects are no longer one at a time.** Before, one server-wide lock was held across every create, update and delete, from the look-up of the stored object to the write, and one more across every create that `Limits` counts. Now a write reserves the object it replaces or deletes, the ven of a resource it creates or replaces, and, for a counted create, the quota of that client for that kind; writes whose reservations differ reach the store at the same time. A `Store` must already be safe for concurrent use; one that relied on the VTN for writes one at a time must now do that itself.
+- **A write that needs a held reservation waits only as long as its request's context lets it**, and is then answered 503 (`openadr.ErrUnavailable` for a client of this module). Before, it waited in the lock however long the store took, also after its client had gone.
+- **A store may call the VTN**, also to write, while it stores, except to write what the write in progress reserved (that waits until its own context ends). Before, every such write deadlocked.
+- **A collection that implements `storage.Conditional` is updated with `UpdateIf`**, and an update of an object that was written since the VTN read it is answered 409. `storage.Memory` and `storage.File` implement it. Before, such a write was overwritten.
+
+### Added
+
+- **`storage.Conditional`**, an optional extension of `storage.Collection`: `UpdateIf(ctx, v, modified)` replaces an object only while its `Metadata.Modified` is `modified`, and otherwise returns a `*storage.ConstraintError`. `storagetest.Run` checks a store whose collections have it.
 
 ### Fixed
 
@@ -17,17 +30,19 @@ Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/bl
 
 ### Tests
 
+- `server`: `TestStoreWriteHoldsOnlyItsObject` (C1: while a program is stored by a store that blocks, other programs, vens and reads are served), `TestStoreThatWritesThroughTheVTN` (C2), `TestConflictingWriteWaitsWithinItsContext` (C5: an update, a delete, a resource create, a counted create and a subscription that wait for a held reservation are answered 503 when their context ends; another client's create goes on), `TestWriteToAPathWithoutAnID` and `TestConditionalStoreFencesUpdates` (C9). The first two fail at v0.10.0 (the test times out). `server/storage`: the new `Conditional` subtest of `storagetest.Run` checks `UpdateIf` of every collection that has it, for `Memory` and `File` (with a reopen).
 - `TestSenderCloseAbandonsACallback`, `TestSenderCloseWaitsForItsOwnWork` (`notification/webhook`) and `TestPublisherCloseAbandonsACallback` (`notification/mqtt`): C1, C11. With `OnDelivered` or `OnPublished` held, `Close` with an ended context returns `context.Canceled`; the abandoned callback is counted and is the only goroutine left; once released, nothing more is sent and no goroutine remains (the package's leak check). Both "abandons" tests fail at v0.10.0 (`Close` does not return).
 - `TestCloseDoesNotSendWhatIsQueued` waits for the give-up of the queue, which may now end after `Close` returned.
 
 ### Documentation
 
 - `webhook.Sender.Close`, `mqtt.Publisher.Close`; API.md, LIMITATIONS.md, TESTING.md (L15).
+- `storage.Store` (what the VTN reserves, and that it calls the store with no lock held), `storage.Conditional`; API.md (concurrency, `Limits`, the storage package), LIMITATIONS.md, TESTING.md (store writes). docs/api regenerated.
 
 ### Verification
 
 - `make check`.
-- gorelease against v0.10.0: no API changes; v0.10.1 is a valid version.
+- gorelease against v0.10.0: compatible changes (`storage.Conditional`); v0.11.0 is a valid version.
 
 ---
 
