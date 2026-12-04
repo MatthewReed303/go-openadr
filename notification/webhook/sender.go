@@ -122,7 +122,13 @@ type Sender struct {
 	ready            []*host          // hosts with a lane ready and nothing on its way, in turn
 	waiting          int              // notifications not on their way
 	pending          int              // notifications not finished
-	wg               sync.WaitGroup
+	// running counts the goroutines of work; idle is closed when the last
+	// has ended (after Close).
+	running int
+	idle    chan struct{}
+	// calls counts the workers that are in a callback: a Close that ran
+	// out of time waits for the others, and abandons these.
+	calls guard.Calls
 	// workers are the goroutines of work, which Close waits for: a Close
 	// on one of them does not wait.
 	workers  goid.Set
@@ -178,6 +184,12 @@ func (s *Sender) finish(d *delivery, err error) {
 	}
 }
 
+// reports says whether reporting what became of d calls the application:
+// its done function, the Metrics or the Logger.
+func (s *Sender) reports(d *delivery) bool {
+	return d.done != nil || s.cfg.Metrics != nil || s.logger.Active()
+}
+
 // metric calls a callback of the Metrics, when there are any.
 func (s *Sender) metric(callback string, f func(Metrics)) {
 	if s.cfg.Metrics != nil {
@@ -222,6 +234,7 @@ func NewSender(cfg SenderConfig) *Sender {
 		cfg: cfg, client: cfg.HTTPClient, logger: guard.NewLogger(cfg.Logger, "webhook"),
 		perHost: cfg.Queue, total: capacity(cfg.Queue, cfg.Workers),
 		lanes: make(map[string]*lane), hosts: make(map[string]*host),
+		running: cfg.Workers, idle: make(chan struct{}),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	s.stopped, s.abort = context.WithCancel(context.Background())
@@ -229,7 +242,6 @@ func NewSender(cfg SenderConfig) *Sender {
 		s.client = defaultClient(cfg.AllowInsecure)
 	}
 	for range cfg.Workers {
-		s.wg.Add(1)
 		go s.work()
 	}
 	return s
@@ -534,9 +546,14 @@ func (s *Sender) takeWaiting() *delivery {
 // Close stops accepting notifications and waits until those that are queued
 // have been delivered or given up on, or until ctx ends, whichever is first.
 // When ctx ends first, the requests on their way are cancelled and what is
-// still queued is given up on without being sent. It may be called more
-// than once and from several goroutines at the same time; each call waits
-// in the same way.
+// still queued is given up on without being sent, and Close returns
+// ctx.Err() once each worker has stopped or is in a callback of the
+// application (the Metrics, a done function, the Logger's handler, the
+// SenderConfig.HTTPClient). Close does not wait for such a callback: it is
+// abandoned, and its worker, once it returns, gives up what is left (done
+// and OnFailed are called for it, after Close has returned) and ends,
+// without another request. It may be called more than once and from
+// several goroutines at the same time; each call waits in the same way.
 //
 // Close may also be called from the Metrics callbacks, the done function of
 // SendConfirmed and the Logger's handler. On a goroutine of the Sender,
@@ -562,26 +579,39 @@ func (s *Sender) Close(ctx context.Context) error {
 
 // wait waits until the workers have stopped, or until ctx ends: then the
 // requests on their way are cancelled and what is still queued is given up
-// on.
+// on, and it waits only for the workers that are not in a callback (the
+// Metrics, a done function, the Logger's handler, an HTTPClient of the
+// application). It returns ctx.Err() once each worker has stopped or is in
+// a callback; such a worker is abandoned: it stays counted in running and
+// calls until the callback returns, then gives up what is left and ends.
 func (s *Sender) wait(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() { s.wg.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-s.idle:
 		s.abort()
 		return nil
 	case <-ctx.Done():
-		// Give up on what is still waiting, and on the requests on their
-		// way.
-		s.stopOnce.Do(func() {
-			s.mu.Lock()
-			s.stopping = true
-			s.cond.Broadcast()
-			s.mu.Unlock()
-		})
-		s.abort()
-		<-done
-		return ctx.Err()
+	}
+	// Give up on what is still waiting, and on the requests on their way.
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stopping = true
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	s.abort()
+	for {
+		in, entered := s.calls.In()
+		s.mu.Lock()
+		running := s.running
+		s.mu.Unlock()
+		if running <= in {
+			return ctx.Err()
+		}
+		select {
+		case <-s.idle:
+			return ctx.Err()
+		case <-entered:
+		}
 	}
 }
 
@@ -595,10 +625,16 @@ func (s *Sender) work() {
 	returned := false
 	defer func() {
 		if !returned {
-			s.wg.Add(1)
+			// The goroutine that takes its place keeps its count.
 			go s.work()
+			return
 		}
-		s.wg.Done()
+		s.mu.Lock()
+		s.running--
+		if s.running == 0 {
+			close(s.idle)
+		}
+		s.mu.Unlock()
 	}()
 	defer s.workers.Enter()()
 	s.mu.Lock()
@@ -636,6 +672,9 @@ func (s *Sender) closedError(last error) error {
 
 // failed reports a notification that is given up on.
 func (s *Sender) failed(d *delivery, attempts int, err error) {
+	if s.reports(d) {
+		defer s.calls.Enter()()
+	}
 	var took time.Duration
 	if !d.start.IsZero() {
 		took = time.Since(d.start)
@@ -693,6 +732,9 @@ func (s *Sender) attempt(l *lane, d *delivery) {
 	s.mu.Unlock()
 
 	if err == nil {
+		if s.reports(d) {
+			defer s.calls.Enter()()
+		}
 		defer s.finish(d, nil)
 		s.metric("Metrics.OnDelivered", func(m Metrics) { m.OnDelivered(d.attempts, time.Since(d.start)) })
 		return
@@ -729,6 +771,10 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 		req.Header.Set("Authorization", "Bearer "+d.token)
 	}
 	var resp *http.Response
+	if s.cfg.HTTPClient != nil {
+		// The application's: Close does not wait for it.
+		defer s.calls.Enter()()
+	}
 	// On a goroutine of its own: a transport of the application that
 	// panics or calls runtime.Goexit fails this attempt, and stops neither
 	// the worker nor the process.

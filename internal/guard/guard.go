@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"time"
 )
 
@@ -208,4 +209,45 @@ func (g Logger) lost(value any, stack string) {
 	r := slog.NewRecord(time.Now(), slog.LevelError, g.prefix+": "+msgFailed, 0)
 	r.Add(slog.String("callback", "Logger"), slog.Any("value", value), slog.String("stack", stack))
 	_ = g.l.Handler().Handle(context.Background(), r)
+}
+
+// Calls counts the goroutines of a component that are in the
+// application's code, so that a Close whose context has ended can tell a
+// goroutine in the library's code, which ends promptly once it is told to
+// stop and which Close waits for, from one in a callback, which no one can
+// stop and which Close abandons. The zero Calls is ready to use; a
+// component marks only the calls of the goroutines its Close waits for.
+type Calls struct {
+	mu      sync.Mutex
+	in      int
+	entered chan struct{} // closed, and replaced, at each Enter
+}
+
+// Enter marks the calling goroutine as in the application's code until
+// leave is called; a call that ends by panic or runtime.Goexit calls leave
+// when it is deferred.
+func (c *Calls) Enter() (leave func()) {
+	c.mu.Lock()
+	c.in++
+	if c.entered != nil {
+		close(c.entered)
+		c.entered = nil
+	}
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.in--
+		c.mu.Unlock()
+	}
+}
+
+// In returns the number of goroutines in the application's code, and a
+// channel closed when one more enters.
+func (c *Calls) In() (n int, entered <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entered == nil {
+		c.entered = make(chan struct{})
+	}
+	return c.in, c.entered
 }

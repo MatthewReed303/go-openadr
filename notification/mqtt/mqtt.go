@@ -221,6 +221,10 @@ type Publisher struct {
 	// running bounds what run waits for; Close ends it, with stop. It is a
 	// pointer so that Publisher stays comparable.
 	running *runContext
+	// calls counts run, and a reader of a connection in OnLateAck, while
+	// they are in a callback: a Close that ran out of time abandons them.
+	// A pointer, as running.
+	calls *guard.Calls
 	// waitedFor are the goroutines Close waits for: that of run, and one
 	// that reads a connection while it is in OnLateAck, which run may wait
 	// for. A Close on one of them does not wait. A pointer, as running.
@@ -250,7 +254,7 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		cfg.Queue = 1024
 	}
 	p := &Publisher{cfg: cfg, log: guard.NewLogger(cfg.Logger, "mqtt"), queue: make(chan message, cfg.Queue), stop: make(chan struct{}), done: make(chan struct{}),
-		waitedFor: &goid.Set{}}
+		waitedFor: &goid.Set{}, calls: &guard.Calls{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.running = &runContext{ctx: ctx, cancel: cancel}
 	go p.run()
@@ -267,7 +271,9 @@ func (p *Publisher) Publish(topic string, body []byte) {
 	if !p.enqueue(message{topic: topic, body: body}) {
 		// Reported once the lock is released: a Logger or Metrics that
 		// is slow holds up this call and no other.
-		p.warn("mqtt: queue full, notification dropped", slog.String("topic", topic))
+		// On the caller's goroutine, which Close does not wait for: not
+		// marked in p.calls.
+		p.log.Warn("mqtt: queue full, notification dropped", slog.String("topic", topic))
 		metric(p.log, p.cfg.Metrics, "Metrics.OnDropped", Metrics.OnDropped)
 	}
 }
@@ -289,9 +295,14 @@ func (p *Publisher) enqueue(m message) bool {
 }
 
 // Close stops accepting notifications and waits until those that are queued
-// have reached the broker, or until ctx ends, whichever is first. It may be
-// called more than once and from several goroutines at the same time; each
-// call waits in the same way.
+// have reached the broker, or until ctx ends, whichever is first. When ctx
+// ends first, what is queued and a PUBLISH waiting for its acknowledgement
+// are given up, and Close returns ctx.Err() once the Publisher has stopped
+// or is held by a callback of the application (the Metrics, the Logger's
+// handler). Close does not wait for such a callback: it is abandoned, and
+// the Publisher, once it returns, publishes nothing more and stops. It may
+// be called more than once and from several goroutines at the same time;
+// each call waits in the same way.
 //
 // Close may also be called from the Metrics callbacks and the Logger's
 // handler. On a goroutine of the Publisher, which it would wait for, it does
@@ -315,23 +326,48 @@ func (p *Publisher) Close(ctx context.Context) error {
 }
 
 // wait waits until run has ended, or until ctx ends: then what is queued,
-// and a PUBLISH waiting for its acknowledgement, are given up.
+// and a PUBLISH waiting for its acknowledgement, are given up, and it waits
+// for run only while neither run nor a reader that run waits for is in a
+// callback (the Metrics, the Logger's handler). It returns ctx.Err() once
+// run has ended or is held by a callback; that callback is abandoned: run
+// ends once it has returned, and publishes nothing more.
 func (p *Publisher) wait(ctx context.Context) error {
 	select {
 	case <-p.done:
 		return nil
 	case <-ctx.Done():
-		p.stopOnce.Do(func() {
-			close(p.stop)
-			p.running.cancel()
-		})
-		<-p.done
-		return ctx.Err()
+	}
+	p.stopOnce.Do(func() {
+		close(p.stop)
+		p.running.cancel()
+	})
+	for {
+		in, entered := p.calls.In()
+		if in > 0 {
+			return ctx.Err()
+		}
+		select {
+		case <-p.done:
+			return ctx.Err()
+		case <-entered:
+		}
 	}
 }
 
 func (p *Publisher) warn(msg string, attrs ...any) {
+	if p.log.Active() {
+		defer p.calls.Enter()()
+	}
 	p.log.Warn(msg, attrs...)
+}
+
+// metric calls a callback of the Metrics on run, as metric does, marked
+// in p.calls.
+func (p *Publisher) metric(callback string, f func(Metrics)) {
+	if p.cfg.Metrics != nil {
+		defer p.calls.Enter()()
+	}
+	metric(p.log, p.cfg.Metrics, callback, f)
 }
 
 // metric calls a callback of m, when there is an m, through log.
@@ -362,7 +398,10 @@ func (p *Publisher) run() {
 func (p *Publisher) publishAll() {
 	defer p.waitedFor.Enter()()
 	o := p.cfg.options()
-	o.OnLateAck = lateAck(p.log, p.cfg.Metrics, p.waitedFor.Enter)
+	o.OnLateAck = lateAck(p.log, p.cfg.Metrics, func() func() {
+		leave, out := p.waitedFor.Enter(), p.calls.Enter()
+		return func() { out(); leave() }
+	})
 	var conn *imqtt.Conn
 	defer func() {
 		if conn != nil {
@@ -374,6 +413,13 @@ func (p *Publisher) publishAll() {
 	// PUBLISH is not dialled again at once, and for ever.
 	wait := p.cfg.firstWait()
 	for {
+		select {
+		case <-p.stop:
+			// Close gave up, and may have returned while a callback held
+			// run: nothing more is published.
+			return
+		default:
+		}
 		if p.current == nil {
 			m, ok := <-p.queue
 			if !ok {
@@ -392,13 +438,13 @@ func (p *Publisher) publishAll() {
 				if conn == nil {
 					return // closed while the broker was away
 				}
-				metric(p.log, p.cfg.Metrics, "Metrics.OnConnected", Metrics.OnConnected)
+				p.metric("Metrics.OnConnected", Metrics.OnConnected)
 			}
 			ctx, cancel := context.WithTimeout(p.running.ctx, 30*time.Second)
 			err := conn.Publish(ctx, m.topic, m.body)
 			cancel()
 			if err == nil {
-				metric(p.log, p.cfg.Metrics, "Metrics.OnPublished", Metrics.OnPublished)
+				p.metric("Metrics.OnPublished", Metrics.OnPublished)
 				wait = p.cfg.firstWait()
 				break
 			}
@@ -406,13 +452,13 @@ func (p *Publisher) publishAll() {
 				// Fails on every connection: sending it again would hold
 				// up the queue for ever. The connection is not affected.
 				p.warn("mqtt: notification cannot be published, dropped", slog.String("topic", clip(m.topic)), slog.String("error", clip(err.Error())))
-				metric(p.log, p.cfg.Metrics, "Metrics.OnDropped", Metrics.OnDropped)
+				p.metric("Metrics.OnDropped", Metrics.OnDropped)
 				break
 			}
 			if p.running.ctx.Err() != nil {
 				return // Close gave up on it; the connection is closed on the way out
 			}
-			metric(p.log, p.cfg.Metrics, "Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
+			p.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
 			p.warn("mqtt: publishing failed, reconnecting", slog.String("topic", m.topic), slog.Any("error", err))
 			_ = conn.Close()
 			conn = nil

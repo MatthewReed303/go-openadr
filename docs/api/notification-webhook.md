@@ -235,6 +235,11 @@ type Sender struct {
 	// hosts with a lane ready and nothing on its way, in turn
 	// notifications not on their way
 	// notifications not finished
+	// running counts the goroutines of work; idle is closed when the last
+	// has ended (after Close).
+
+	// calls counts the workers that are in a callback: a Close that ran
+	// out of time waits for the others, and abandons these.
 
 	// workers are the goroutines of work, which Close waits for: a Close
 	// on one of them does not wait.
@@ -265,7 +270,7 @@ NewSender returns a running Sender.
 func (s *Sender) Close(ctx context.Context) error
 ```
 
-Close stops accepting notifications and waits until those that are queued have been delivered or given up on, or until ctx ends, whichever is first. When ctx ends first, the requests on their way are cancelled and what is still queued is given up on without being sent. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
+Close stops accepting notifications and waits until those that are queued have been delivered or given up on, or until ctx ends, whichever is first. When ctx ends first, the requests on their way are cancelled and what is still queued is given up on without being sent, and Close returns ctx.Err() once each worker has stopped or is in a callback of the application (the Metrics, a done function, the Logger's handler, the SenderConfig.HTTPClient). Close does not wait for such a callback: it is abandoned, and its worker, once it returns, gives up what is left (done and OnFailed are called for it, after Close has returned) and ends, without another request. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
 
 Close may also be called from the Metrics callbacks, the done function of SendConfirmed and the Logger's handler. On a goroutine of the Sender, which it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Sender goes on, once that callback has returned, until what is queued has been delivered or given up on, or until ctx ends, as it does for a Close on another goroutine. OnDropped, and a done function called before SendConfirmed returns, run on the goroutine that called SendConfirmed: a Close there waits.
 
