@@ -539,7 +539,42 @@ func TestWriteStoreCallsHaveABudget(t *testing.T) {
 
 // A DecisionTimeout above MaxDecisionTimeout is refused.
 func TestDecisionTimeoutHasAMaximum(t *testing.T) {
-	if _, err := server.New(server.Config{Validator: auth.ValidatorFunc(lbTokens), TokenURL: "https://idp.example/token", DecisionTimeout: server.MaxDecisionTimeout + time.Nanosecond}); err == nil {
-		t.Error("New accepted a DecisionTimeout above MaxDecisionTimeout")
+	cfg := server.Config{Store: storage.NewMemory(), Validator: lbTokens, TokenURL: "https://idp.example/token"}
+	cfg.DecisionTimeout = server.MaxDecisionTimeout
+	vtn, err := server.New(cfg)
+	if err != nil {
+		t.Fatalf("New with MaxDecisionTimeout: %v", err)
 	}
+	_ = vtn.Close()
+	cfg.DecisionTimeout = server.MaxDecisionTimeout + time.Nanosecond
+	if _, err := server.New(cfg); err == nil || !strings.Contains(err.Error(), "DecisionTimeout") {
+		t.Errorf("New with a DecisionTimeout above MaxDecisionTimeout = %v, want an error about it", err)
+	}
+}
+
+// The calls of Verify from one source keep their places until they return:
+// past 64 of them, a subscription from that source is refused without a
+// call of Verify.
+func TestVerifyHasAShareBySource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newLBGate()
+		defer g.open()
+		vtn := lbVTN(t, server.Config{DecisionTimeout: time.Second, Webhooks: &lbHooks{verify: g}})
+		body := `{"clientName":"bl","objectOperations":[{"objects":["PROGRAM"],"operations":["CREATE"],"callbackUrl":"http://ok.test/hook"}]}`
+		const share = 64
+		for range share {
+			if r := <-lbStart(vtn, "POST", "/subscriptions", "bl", body, "192.0.2.1:1234"); r.status < 400 {
+				t.Fatalf("answer = %d, want a refusal", r.status)
+			}
+		}
+		if r := <-lbStart(vtn, "POST", "/subscriptions", "bl", body, "192.0.2.1:9999"); r.status < 400 {
+			t.Errorf("subscription past the share of its source = %d, want a refusal", r.status)
+		}
+		if st := vtn.DecisionStats().Verify; st.NotCalled != 1 || st.Running != share {
+			t.Errorf("DecisionStats = %+v, want NotCalled 1, Running %d", st, share)
+		}
+		g.open()
+		synctest.Wait()
+		_ = vtn.Close()
+	})
 }
