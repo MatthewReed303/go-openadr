@@ -123,9 +123,19 @@ func TestSenderMetricsDroppedAndClosed(t *testing.T) {
 	if st.Failed != 2 || st.Dropped != 1 {
 		t.Errorf("Stats: %+v, want 2 failed (the first and the waiting one) and 1 dropped", st)
 	}
-	m.mu.Lock()
-	got, last := slices.Clone(m.events), m.last
-	m.mu.Unlock()
+	// One that ran when Close ran out of time was abandoned, not
+	// discarded: it is reported when it returns.
+	var got []string
+	var last error
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		m.mu.Lock()
+		got, last = slices.Clone(m.events), m.last
+		m.mu.Unlock()
+		if len(got)-1+int(st.ObservationsDiscarded) >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	failed := 0
 	for _, e := range got[1:] {
 		if e != "failed after 1" && e != "failed after 0" {

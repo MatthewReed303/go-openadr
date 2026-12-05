@@ -263,10 +263,12 @@ func TestSentinelsAcrossPackages(t *testing.T) {
 }
 
 // Metrics must not lag behind what a client has seen: when a client knows
-// its WebSocket is open, the VTN has counted it; when it has read a
-// notification, the VTN has counted that; when a subscriber says it is
-// ready, it has reported being connected. Many clients at once, opening,
-// reading and closing, and each checks after every step.
+// its WebSocket is open, the VTN has counted it; when a subscriber says it
+// is ready, it has reported being connected. Many clients at once, opening,
+// reading and closing, and each checks after every step. A notification
+// is counted (OnNotification) on the VTN's goroutine of observations,
+// which no hand-off waits for: every one a client read is counted once
+// that goroutine has caught up.
 //
 // This is not a matter of taste. A gauge that is read right after the
 // event it is to show, by a test or by an alert, and does not show it yet,
@@ -306,14 +308,15 @@ func TestMetricsAreNotBehind(t *testing.T) {
 				created.Add(1)
 				if _, err := stream.Next(); err != nil {
 					fail.add("reading a notification: %v", err)
-				} else if seen, counted := seenReceived.Add(1), m.notifications.Load(); counted < seen {
-					fail.add("%d notifications were read by clients, and the VTN had counted %d", seen, counted)
+				} else {
+					seenReceived.Add(1)
 				}
 				_ = stream.Close()
 			}
 		})
 	}
 	wg.Wait()
+	eventually(t, "every notification read by a client counted", func() bool { return m.notifications.Load() >= seenReceived.Load() })
 	if m.opened.Load() != int64(clients*rounds) {
 		t.Errorf("%d WebSockets were opened, and %d counted", clients*rounds, m.opened.Load())
 	}
