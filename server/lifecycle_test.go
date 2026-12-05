@@ -208,7 +208,9 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 		}
 	}
 
-	inNext := func() bool { return calledFrom("server.(*outbox).next") && !calledFrom("server.(*outbox).confirmed") }
+	// next runs from the loop, from a hand-off and, for what follows a
+	// settled delivery, from confirmed: any of them.
+	inNext := func() bool { return calledFrom("server.(*outbox).next") }
 	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
 	inAge := func() bool { return calledFrom("server.(*outbox).old.func1") }
 	reported := map[string]int{}
@@ -235,6 +237,10 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 		reported[site.callback]++
 		h.WaitFailures(t, site.callback, reported[site.callback])
 		delivered(name, site.times)
+		// The sender's answer is taken up on the outbox's goroutine after
+		// it was given: the next site is armed once this delivery is
+		// settled, so that it is not this one's that the site stops.
+		eventually(t, name+" settled", func() bool { return pending(t, mem) == 0 })
 	}
 
 	// The loop's own reading of the outbox.
@@ -295,7 +301,9 @@ func TestOutboxCallsThatGoexit(t *testing.T) {
 			}
 		}
 	}
-	inNext := func() bool { return calledFrom("server.(*outbox).next") && !calledFrom("server.(*outbox).confirmed") }
+	// next runs from the loop, from a hand-off and, for what follows a
+	// settled delivery, from confirmed: any of them.
+	inNext := func() bool { return calledFrom("server.(*outbox).next") }
 	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
 	inAge := func() bool { return calledFrom("server.(*outbox).old.func1") }
 	inRound := func() bool { return calledFrom("server.(*outbox).round") }
@@ -331,6 +339,9 @@ func TestOutboxCallsThatGoexit(t *testing.T) {
 		if !hit() {
 			t.Errorf("%s: %s was not called there", name, site.arm)
 		}
+		// The next site is armed once this delivery is settled, so that it
+		// is this site's own delivery that reaches it.
+		eventually(t, name+" settled", func() bool { return pending(t, mem) == 0 })
 	}
 }
 
