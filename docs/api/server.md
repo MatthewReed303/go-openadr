@@ -654,6 +654,8 @@ type Server struct {
 
 	// The gates of the mechanisms of the application's and of the outbox's
 	// calls (see boundedCall).
+	// The gates of the application's code the VTN gives up on (see gate):
+	// the senders of webhooks by owner, the rest for all at once.
 
 }
 ```
@@ -737,11 +739,12 @@ type ServerStats struct {
 	// Authorizer had not decided about them within NotificationTimeout.
 	NotificationsUndecided uint64
 	// NotificationsDropped counts notifications not handed over: because
-	// too many were waiting for the same object and subscriber, or in all
-	// (the oldest is dropped, and the next one handed over says how many
-	// were lost before it: NotificationLossMetrics), or because a call of
-	// the same mechanism (Config.Webhooks, Config.MQTT) that was given up
-	// on had not returned yet. HandoffsDiscarded counts those still
+	// too many were waiting for the same object and subscriber, for the
+	// subscriber, or in all (the subscriber's oldest is dropped, and the
+	// next one handed over says how many were lost before it:
+	// NotificationLossMetrics), or because a call of the same mechanism
+	// (Config.Webhooks for the same subscriber, Config.MQTT) that was given
+	// up on had not returned yet. HandoffsDiscarded counts those still
 	// waiting when Shutdown had let the VTN hand over what waited for as
 	// long as it does.
 	NotificationsDropped, HandoffsDiscarded uint64
@@ -815,8 +818,9 @@ type WebhookSender interface {
 	// have been answered, in the order of the writes of the object, and no
 	// write waits for it: one that has not returned within
 	// Config.NotificationTimeout is given up and counted, and until it
-	// returns no other notification is handed to the sender (they are
-	// dropped and counted; see ServerStats). One that does not return
+	// returns no other notification of that subscriber is handed to the
+	// sender (they are dropped and counted; see ServerStats), nor any of
+	// another subscriber while 8 subscribers each have such a call. One that does not return
 	// normally is logged and costs that notification only.
 	// A sender that also has the method
 	//

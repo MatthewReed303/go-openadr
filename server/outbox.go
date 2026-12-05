@@ -347,7 +347,7 @@ type result[T any] struct {
 func storeCall[T any](o *outbox, callback string, f func(ctx context.Context) T) (T, bool) {
 	ctx, cancel := o.s.storeContext()
 	defer cancel()
-	v, out := boundedCall(o.s, &o.s.outboxGate, ctx, callback, f)
+	v, out := boundedCall(o.s, &o.s.outboxGate, "", ctx, callback, f)
 	return v, out == callReturned
 }
 
@@ -396,7 +396,7 @@ func (o *outbox) add(owner, subscriptionID, callbackURL, bearerToken string, bod
 		}
 		ctx, cancel := o.s.storeContext()
 		var out callOutcome
-		err, out = boundedCall(o.s, &o.s.addGate, ctx, "Outbox.AddDelivery", func(ctx context.Context) error { return o.store.AddDelivery(ctx, d) })
+		err, out = boundedCall(o.s, &o.s.addGate, "", ctx, "Outbox.AddDelivery", func(ctx context.Context) error { return o.store.AddDelivery(ctx, d) })
 		cancel()
 		switch out {
 		case callReturned:
@@ -580,12 +580,12 @@ func (o *outbox) deliverNext(callbackURL string, queue []storage.Delivery) {
 		ctx, cancel := o.s.deliverContext()
 		var out callOutcome
 		if owned := o.s.owned; owned != nil {
-			_, out = boundedCall(o.s, &o.s.senderGate, ctx, "WebhookSender.SendFor", func(context.Context) struct{} {
+			_, out = boundedCall(o.s, &o.s.senderGate, owner, ctx, "WebhookSender.SendFor", func(context.Context) struct{} {
 				owned.SendFor(owner, d.CallbackURL, d.BearerToken, d.Body, done)
 				return struct{}{}
 			})
 		} else {
-			_, out = boundedCall(o.s, &o.s.senderGate, ctx, "ConfirmingSender.SendConfirmed", func(context.Context) struct{} {
+			_, out = boundedCall(o.s, &o.s.senderGate, owner, ctx, "ConfirmingSender.SendConfirmed", func(context.Context) struct{} {
 				o.sender.SendConfirmed(d.CallbackURL, d.BearerToken, d.Body, done)
 				return struct{}{}
 			})

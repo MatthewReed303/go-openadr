@@ -319,3 +319,68 @@ func TestShutdownLetsTheOutboxTakeUpTheAnswers(t *testing.T) {
 		t.Errorf("%d delivered notifications are still recorded after Close", n)
 	}
 }
+
+// confirmingURLSender is a ConfirmingSender that holds every notification
+// to stuckURL for hold, and confirms and counts the others.
+type confirmingURLSender struct {
+	urlSender
+}
+
+func (s *confirmingURLSender) SendConfirmed(url, token string, body []byte, done func(error)) {
+	s.Send(url, token, body)
+	if url != stuckURL {
+		done(nil)
+	}
+}
+
+// With an outbox, a sender that does not return for one subscriber's
+// callback URL within NotificationTimeout is given up on for that
+// subscriber only: another subscriber's notifications are delivered
+// meanwhile, not left for a later round.
+func TestOutboxSlowCallbackURLHoldsUpOnlyItsSubscriber(t *testing.T) {
+	s := &confirmingURLSender{urlSender{hold: 2 * time.Second}}
+	mem := storage.NewMemory()
+	vtn, ids := newSubscribersVTN(t, bounded(server.Config{Webhooks: s, Outbox: mem, RedeliverEvery: time.Hour}, 0, 0, 200*time.Millisecond), 6)
+	for i, id := range ids {
+		if r := call(vtn, "PUT", "/programs/"+id, "bl", fmt.Sprintf(`{"programName":"q%d"}`, i)); r.status != http.StatusOK {
+			t.Fatalf("update %d: %d %s", i, r.status, r.body)
+		}
+		eventually(t, "the other subscriber notified", func() bool { return s.delivered() == i+1 })
+		time.Sleep(300 * time.Millisecond)
+	}
+	if n := statsOf(vtn).AbandonedCalls; n == 0 {
+		t.Error("the sender was not given up on for the stuck subscriber")
+	}
+}
+
+// Shutdown waits for the outbox to take up what was posted to it for the
+// bound of its drain and no longer, nor past its context: what the outbox
+// has not done then stays recorded.
+func TestShutdownDrainOfTheOutboxIsBounded(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		drain time.Duration
+		ctx   time.Duration
+	}{{"drain", 50 * time.Millisecond, 5 * time.Second}, {"context", 5 * time.Second, 50 * time.Millisecond}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Cleanup(server.SetHandoffDrain(c.drain))
+			mem := storage.NewMemory()
+			sender := &holding{}
+			vtn := newBoundedVTN(t, server.Config{Store: mem, Outbox: slowForgetting{mem, time.Second}, Webhooks: sender, RedeliverEvery: time.Hour})
+			subscribeWebhook(t, vtn, "bl", "PROGRAM", "CREATE", "https://example.com/hook")
+			created(t, vtn, "/programs", `{"programName":"p"}`)
+			sender.wait(t, "the delivery", func(sent []string, _ map[string]string) bool { return len(sent) == 1 })
+			sender.confirmAll()
+			ctx, cancel := context.WithTimeout(context.Background(), c.ctx)
+			defer cancel()
+			began := time.Now()
+			_ = vtn.Shutdown(ctx)
+			if took := time.Since(began); took > 500*time.Millisecond {
+				t.Errorf("Shutdown took %v", took)
+			}
+			if n := pending(t, mem); n != 1 {
+				t.Errorf("%d recorded, want the one the outbox had not forgotten yet", n)
+			}
+		})
+	}
+}

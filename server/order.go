@@ -30,11 +30,15 @@ import (
 // hand-offs of the lanes one at a time, the owners in turn, one worker per
 // owner at most: one subscriber's many notifications, or a mechanism that
 // is slow, hold up the notifications of that subscriber and not those of
-// another. A lane keeps the batches of at most laneQueue writes, and all
-// lanes together at most handoffQueue: past that the oldest batch of the
-// lane is dropped and counted (ServerStats.NotificationsDropped), and the
-// next notification handed over for that object and owner says how many
-// were lost before it (NotificationLossMetrics, and the log).
+// another. A lane keeps the batches of at most laneQueue writes, the lanes
+// of an owner at most an eighth of handoffQueue (no less than laneQueue),
+// and all lanes together at most handoffQueue: past the first, the oldest
+// batch of the lane is dropped; past the second, the owner's oldest of its
+// longest lane; past the third, that of the owner with the most waiting
+// when it has more than this one, and this one otherwise. A dropped batch
+// is counted (ServerStats.NotificationsDropped), and the next notification
+// handed over for that object and owner says how many were lost before it
+// (NotificationLossMetrics, and the log).
 //
 // mu guards the queues and nothing else: no hand-off is made with it held.
 type tickets struct {
@@ -45,10 +49,14 @@ type tickets struct {
 	// lanes. busy counts the workers at an owner's lanes, and workers
 	// those running; queued counts the batches in all lanes, and waiting
 	// the hand-offs in them.
-	lanes   map[laneKey]*handoffLane
-	owners  []string
-	ready   map[string][]*handoffLane
-	busy    map[string]int
+	lanes  map[laneKey]*handoffLane
+	owners []string
+	ready  map[string][]*handoffLane
+	busy   map[string]int
+	// owned counts the batches waiting of each owner, and handing is the
+	// lane of each owner being handed over.
+	owned   map[string]int
+	handing map[string]*handoffLane
 	workers int
 	queued  int
 	waiting int
@@ -86,6 +94,7 @@ type laneKey struct{ object, owner string }
 // one handed over.
 type handoffLane struct {
 	key       laneKey
+	kind      openadr.ObjectType
 	queue     [][]handoff
 	scheduled bool
 	lost      int
@@ -172,6 +181,8 @@ func (s *Server) queueLocked(object string, work []handoff) {
 		ts.lanes = map[laneKey]*handoffLane{}
 		ts.ready = map[string][]*handoffLane{}
 		ts.busy = map[string]int{}
+		ts.owned = map[string]int{}
+		ts.handing = map[string]*handoffLane{}
 	}
 	var owners []string
 	batches := map[string][]handoff{}
@@ -181,19 +192,32 @@ func (s *Server) queueLocked(object string, work []handoff) {
 		}
 		batches[h.owner] = append(batches[h.owner], h)
 	}
+	share := max(laneQueue, handoffQueue/8)
 	for _, owner := range owners {
 		batch := batches[owner]
 		k := laneKey{object, owner}
 		l := ts.lanes[k]
 		if l == nil {
-			l = &handoffLane{key: k}
+			l = &handoffLane{key: k, kind: batch[0].object}
 			ts.lanes[k] = l
 		}
-		if len(l.queue) >= laneQueue || ts.queued >= handoffQueue {
-			if len(l.queue) == 0 {
-				// Full in all, and nothing of this lane to make room with:
-				// this batch is dropped. When nothing of the lane is being
-				// handed over to tell the loss with, it is told now.
+		switch {
+		case len(l.queue) >= laneQueue:
+			s.dropOldestLocked(l)
+		case ts.owned[owner] >= share:
+			// An owner at its share makes room with its own.
+			s.dropOldestLocked(s.longestLaneLocked(owner, l))
+		case ts.queued >= handoffQueue:
+			// Full in all: the owner with the most waiting makes room,
+			// when it has more than this one.
+			if victim := s.largestOwnerLocked(); victim != owner && ts.owned[victim] > ts.owned[owner] {
+				s.dropOldestLocked(s.longestLaneLocked(victim, nil))
+			} else if len(l.queue) > 0 {
+				s.dropOldestLocked(l)
+			} else {
+				// Nothing of this lane to make room with: this batch is
+				// dropped. When nothing of the lane is being handed over
+				// to tell the loss with, it is told now.
 				s.stats.notificationsDropped.Add(uint64(len(batch)))
 				if l.scheduled {
 					l.lost += len(batch)
@@ -203,17 +227,11 @@ func (s *Server) queueLocked(object string, work []handoff) {
 				}
 				continue
 			}
-			oldest := l.queue[0]
-			l.queue[0] = nil
-			l.queue = l.queue[1:]
-			ts.queued--
-			ts.waiting -= len(oldest)
-			l.lost += len(oldest)
-			s.stats.notificationsDropped.Add(uint64(len(oldest)))
 		}
 		l.queue = append(l.queue, batch)
 		ts.queued++
 		ts.waiting += len(batch)
+		ts.owned[owner]++
 		if !l.scheduled {
 			l.scheduled = true
 			s.readyLocked(l)
@@ -226,6 +244,54 @@ func (s *Server) queueLocked(object string, work []handoff) {
 		}
 		go s.handOffs()
 	}
+}
+
+// dropOldestLocked drops the oldest batch of l, counted, and has its loss
+// told with the next one handed over of l (see handOffs).
+func (s *Server) dropOldestLocked(l *handoffLane) {
+	ts := &s.order
+	oldest := l.queue[0]
+	l.queue[0] = nil
+	l.queue = l.queue[1:]
+	ts.queued--
+	ts.waiting -= len(oldest)
+	if ts.owned[l.key.owner]--; ts.owned[l.key.owner] == 0 {
+		delete(ts.owned, l.key.owner)
+	}
+	l.lost += len(oldest)
+	s.stats.notificationsDropped.Add(uint64(len(oldest)))
+}
+
+// longestLaneLocked returns the lane of owner with the most batches
+// waiting, prefer when it has as many; owner has some.
+func (s *Server) longestLaneLocked(owner string, prefer *handoffLane) *handoffLane {
+	ts := &s.order
+	best := prefer
+	if best != nil && len(best.queue) == 0 {
+		best = nil
+	}
+	consider := func(l *handoffLane) {
+		if l != nil && len(l.queue) > 0 && (best == nil || len(l.queue) > len(best.queue)) {
+			best = l
+		}
+	}
+	consider(ts.handing[owner])
+	for _, l := range ts.ready[owner] {
+		consider(l)
+	}
+	return best
+}
+
+// largestOwnerLocked returns the owner with the most batches waiting.
+func (s *Server) largestOwnerLocked() string {
+	ts := &s.order
+	largest, most := "", -1
+	for owner, n := range ts.owned {
+		if n > most || n == most && owner < largest {
+			largest, most = owner, n
+		}
+	}
+	return largest
 }
 
 // readyLocked puts l in the turn of its owner. An owner is in turn when it
@@ -274,7 +340,19 @@ func (s *Server) handOffs() {
 			lanes[0] = nil
 			ts.ready[owner] = lanes[1:]
 		}
+		if len(l.queue) == 0 {
+			// All it had was dropped to make room: its loss is told now.
+			l.scheduled = false
+			if l.lost > 0 {
+				s.announceLoss(l.kind, owner, l.lost)
+				l.lost = 0
+			}
+			s.forgetLaneLocked(l)
+			s.inTurnLocked(owner)
+			continue
+		}
 		ts.busy[owner]++
+		ts.handing[owner] = l
 		batch := l.queue[0]
 		h := batch[0]
 		batch[0] = handoff{}
@@ -282,6 +360,9 @@ func (s *Server) handOffs() {
 			l.queue[0] = nil
 			l.queue = l.queue[1:]
 			ts.queued--
+			if ts.owned[owner]--; ts.owned[owner] == 0 {
+				delete(ts.owned, owner)
+			}
 		} else {
 			l.queue[0] = batch[1:]
 		}
@@ -302,6 +383,7 @@ func (s *Server) handOffs() {
 		if ts.busy[owner]--; ts.busy[owner] == 0 {
 			delete(ts.busy, owner)
 		}
+		delete(ts.handing, owner)
 		if len(l.queue) > 0 {
 			ts.ready[owner] = append(ts.ready[owner], l)
 		} else {
@@ -309,14 +391,21 @@ func (s *Server) handOffs() {
 			if l.lost > 0 {
 				// Dropped while this one was handed over, with nothing
 				// after them to tell it with: told now.
-				s.announceLoss(h.object, owner, l.lost)
+				s.announceLoss(l.kind, owner, l.lost)
 				l.lost = 0
 			}
 			s.forgetLaneLocked(l)
 		}
-		if len(ts.ready[owner]) > 0 {
-			ts.owners = append(ts.owners, owner)
-		}
+		s.inTurnLocked(owner)
+	}
+}
+
+// inTurnLocked puts owner, which no worker is at, back in turn when it has
+// lanes ready.
+func (s *Server) inTurnLocked(owner string) {
+	ts := &s.order
+	if len(ts.ready[owner]) > 0 {
+		ts.owners = append(ts.owners, owner)
 	}
 }
 
@@ -393,7 +482,7 @@ func (s *Server) stopHandOffs() <-chan struct{} {
 		ts.stopped = true
 		s.stats.handoffsDiscarded.Add(uint64(ts.waiting))
 		ts.queued, ts.waiting = 0, 0
-		ts.lanes, ts.ready, ts.owners, ts.busy = nil, nil, nil, nil
+		ts.lanes, ts.ready, ts.owners, ts.busy, ts.owned, ts.handing = nil, nil, nil, nil, nil, nil
 	}
 	if ts.workers == 0 {
 		done := make(chan struct{})
@@ -409,15 +498,15 @@ func (s *Server) deliverContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(s.ctx, s.notifyTimeout)
 }
 
-// deliver calls a mechanism of the application, within the bound of a
-// hand-off: one that does not return in time is abandoned and counted, and
-// while it has not returned no other call of the same mechanism is made:
-// those notifications are dropped and counted
-// (ServerStats.NotificationsDropped).
-func (s *Server) deliver(g *gate, callback string, f func()) {
+// deliver calls a mechanism of the application for owner, within the
+// bound of a hand-off: one that does not return in time is abandoned and
+// counted, and while it has not returned g makes no other call of the same
+// mechanism for that owner (see gate): those notifications are dropped and
+// counted (ServerStats.NotificationsDropped).
+func (s *Server) deliver(g *gate, owner, callback string, f func()) {
 	ctx, cancel := s.deliverContext()
 	defer cancel()
-	_, out := boundedCall(s, g, ctx, callback, func(context.Context) struct{} { f(); return struct{}{} })
+	_, out := boundedCall(s, g, owner, ctx, callback, func(context.Context) struct{} { f(); return struct{}{} })
 	if out == callRefused {
 		s.stats.notificationsDropped.Add(1)
 	}

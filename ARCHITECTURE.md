@@ -178,12 +178,16 @@ eight goroutines of the VTN's own make the hand-offs, the subscribers in
 turn and one goroutine per subscriber at a time, so that a subscriber with
 many notifications or a mechanism that is slow holds up that subscriber's
 notifications only. Those queues are bounded (64 writes per object and
-subscriber, 16384 in all); past that the oldest are dropped, counted and
-announced with the next one handed over (`lost_before`). The calls of the
-application's mechanisms (`Send`, `Publish`) are bounded by
+subscriber, an eighth of all per subscriber, 16384 in all); past that the
+subscriber's own oldest are dropped (when all is full, those of the
+subscriber with the most waiting), counted and announced with the next
+one handed over (`lost_before`). The calls of the application's
+mechanisms (`Send`, `Publish`) are bounded by
 `Config.NotificationTimeout` (`server/bounded.go`): one that does not
 return is given up, and while it runs no other call of that mechanism is
-made. `OnNotification` is posted to the VTN's goroutine of observations. A
+made for the same subscriber, the webhook sender's calls given up on
+being at most 8 of all subscribers (`Publish`, to the application's own
+broker, for all at once). `OnNotification` is posted to the VTN's goroutine of observations. A
 write whose store calls did not return within `Config.StoreTimeout`
 (`server/bounds.go`) keeps its reservation and its ticket until they do,
 and is notified, or not, then.

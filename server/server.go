@@ -211,8 +211,9 @@ type WebhookSender interface {
 	// have been answered, in the order of the writes of the object, and no
 	// write waits for it: one that has not returned within
 	// Config.NotificationTimeout is given up and counted, and until it
-	// returns no other notification is handed to the sender (they are
-	// dropped and counted; see ServerStats). One that does not return
+	// returns no other notification of that subscriber is handed to the
+	// sender (they are dropped and counted; see ServerStats), nor any of
+	// another subscriber while 8 subscribers each have such a call. One that does not return
 	// normally is logged and costs that notification only.
 	// A sender that also has the method
 	//
@@ -304,6 +305,8 @@ type Server struct {
 	lossMetrics NotificationLossMetrics
 	// The gates of the mechanisms of the application's and of the outbox's
 	// calls (see boundedCall).
+	// The gates of the application's code the VTN gives up on (see gate):
+	// the senders of webhooks by owner, the rest for all at once.
 	webhookGate, mqttGate, addGate, outboxGate, senderGate gate
 }
 
@@ -381,6 +384,7 @@ func newServer(cfg Config) (*Server, error) {
 		s.notifyTimeout = defaultNotificationTimeout
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.webhookGate.most, s.senderGate.most = handoffWorkers, handoffWorkers
 	s.observations = lane.New(observationQueue, s.logger)
 	if cfg.Outbox != nil {
 		sender, ok := cfg.Webhooks.(ConfirmingSender)

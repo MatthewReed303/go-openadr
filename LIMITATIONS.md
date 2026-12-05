@@ -83,15 +83,19 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   outcome the VTN did not learn can still be applied by the store after a
   later write.
 - The notifications waiting to be handed over are bounded: those of 64
-  writes per object and subscriber, and of 16384 writes in all, on 8
-  goroutines of the VTN's own; none of these can be configured. Past that
-  the oldest are dropped, counted (`ServerStats.NotificationsDropped`) and
-  announced with the next one handed over for that object and subscriber
+  writes per object and subscriber, of 2048 writes per subscriber (an
+  eighth of all), and of 16384 writes in all, on 8 goroutines of the VTN's
+  own; none of these can be configured. Past them a subscriber's oldest
+  are dropped (when all is full, those of the subscriber with the most
+  waiting), counted (`ServerStats.NotificationsDropped`) and announced
+  with the next one handed over for that object and subscriber
   (`NotificationLossMetrics`, `lost_before`); the subscriber is not told
-  over the mechanism itself. A `Send` or `Publish` of the application's that
-  has not returned within `NotificationTimeout` keeps its goroutine until
-  it returns, and until then the notifications of that mechanism are
-  dropped, counted. `Shutdown` hands over what waits for at most 2
+  over the mechanism itself. A `Send` of the application's that has not
+  returned within `NotificationTimeout` keeps its goroutine until it
+  returns, and until then that subscriber's webhook notifications are
+  dropped, counted; when 8 subscribers each have one, so are those of
+  every other subscriber. A `Publish` that has not returned holds up every
+  MQTT notification so. `Shutdown` hands over what waits for at most 2
   seconds (a bound that cannot be configured) and its context, and then
   discards what is left (counted).
 - With an `Outbox`, `Config.Now` gives the time of each record while

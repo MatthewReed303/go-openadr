@@ -294,20 +294,22 @@ func TestHandOffsWaitingAreFullInAll(t *testing.T) {
 	// Full in all, and nothing of c's on its way: told at once.
 	update(c, "c1")
 	eventually(t, "the loss of c told", func() bool { return len(m.losses()) == 1 })
-	if n := statsOf(vtn).NotificationsDropped; n != 2 {
-		t.Errorf("NotificationsDropped = %d, want 2", n)
+	// Full in all, and b's oldest makes room.
+	update(b, "b3")
+	if n := statsOf(vtn).NotificationsDropped; n != 3 {
+		t.Errorf("NotificationsDropped = %d, want 3", n)
 	}
 	release()
 	eventually(t, "the notifications kept", func() bool { return len(sender.sent()) == 3 })
 	settled(t, vtn)
 	got := sender.sent()
-	for i, want := range []string{`"a0"`, `"b1"`, `"b2"`} {
+	for i, want := range []string{`"a0"`, `"b2"`, `"b3"`} {
 		if !strings.Contains(got[i], want) {
 			t.Errorf("sent %d: %s, want %s", i, got[i], want)
 		}
 	}
-	if l := m.losses(); len(l) != 2 || l[0] != "PROGRAM 1" || l[1] != "PROGRAM 1" {
-		t.Errorf("losses told: %q, want two of 1", l)
+	if l := m.losses(); len(l) != 3 || l[0] != "PROGRAM 1" || l[1] != "PROGRAM 1" || l[2] != "PROGRAM 1" {
+		t.Errorf("losses told: %q, want three of 1", l)
 	}
 }
 
@@ -358,5 +360,149 @@ func TestShutdownHandsOverWhatWaits(t *testing.T) {
 	}
 	if st := statsOf(vtn); st.HandoffsDiscarded != 0 || st.AbandonedCalls != 0 {
 		t.Errorf("HandoffsDiscarded = %d, AbandonedCalls = %d, want none", st.HandoffsDiscarded, st.AbandonedCalls)
+	}
+}
+
+// stuckURL is the callback URL whose webhook does not answer in the tests
+// below.
+const stuckURL = "https://stuck.example/hook"
+
+// urlSender is a WebhookSender that holds every Send to stuckURL until
+// released, or for hold when that is set, and counts the others.
+type urlSender struct {
+	hold    time.Duration
+	release chan struct{}
+	mu      sync.Mutex
+	others  int
+}
+
+func (*urlSender) Verify(context.Context, string) error { return nil }
+func (s *urlSender) Send(url, _ string, _ []byte) {
+	if url == stuckURL {
+		if s.hold > 0 {
+			time.Sleep(s.hold)
+		} else {
+			<-s.release
+		}
+		return
+	}
+	s.mu.Lock()
+	s.others++
+	s.mu.Unlock()
+}
+
+func (s *urlSender) delivered() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.others
+}
+
+// newSubscribersVTN is a VTN with two subscribers of updates of programs,
+// bl to stuckURL and other to another webhook, and n programs.
+func newSubscribersVTN(t *testing.T, cfg server.Config, n int) (*server.Server, []string) {
+	t.Helper()
+	cfg.Store = storage.NewMemory()
+	cfg.Validator, cfg.TokenURL = rigTokens, "https://idp.example/token"
+	vtn, err := server.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vtn.Close() })
+	ids := make([]string, n)
+	for i := range n {
+		ids[i] = created(t, vtn, "/programs", fmt.Sprintf(`{"programName":"p%d"}`, i))
+	}
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "UPDATE", stuckURL)
+	subscribeWebhook(t, vtn, "other", "PROGRAM", "UPDATE", "https://example.com/hook")
+	return vtn, ids
+}
+
+// When what may wait to be handed over is full in all, the subscriber with
+// the most waiting makes room: another subscriber's notifications are not
+// dropped for the backlog of one whose webhook does not answer.
+func TestOneSubscribersBacklogLeavesOthersTheirPlace(t *testing.T) {
+	t.Cleanup(server.SetHandoffQueue(4))
+	s := &urlSender{release: make(chan struct{})}
+	t.Cleanup(sync.OnceFunc(func() { close(s.release) }))
+	vtn, ids := newSubscribersVTN(t, bounded(server.Config{Webhooks: s}, 0, 0, 30*time.Second), 8)
+	for i, id := range ids {
+		if r := call(vtn, "PUT", "/programs/"+id, "bl", fmt.Sprintf(`{"programName":"q%d"}`, i)); r.status != http.StatusOK {
+			t.Fatalf("update %d: %d %s", i, r.status, r.body)
+		}
+		eventually(t, "the other subscriber notified", func() bool { return s.delivered() == i+1 })
+	}
+	if n := statsOf(vtn).NotificationsDropped; n == 0 {
+		t.Error("nothing of the subscriber whose webhook does not answer was dropped")
+	}
+}
+
+// A subscriber at its share of what may wait to be handed over (an eighth
+// of it, no less than what one object may have waiting) makes room with
+// its own oldest, and another subscriber's notifications all go out.
+func TestSubscriberAtItsShareDropsItsOwn(t *testing.T) {
+	t.Cleanup(server.SetHandoffQueue(1024)) // a share of 128
+	s := &urlSender{release: make(chan struct{})}
+	t.Cleanup(sync.OnceFunc(func() { close(s.release) }))
+	vtn, ids := newSubscribersVTN(t, bounded(server.Config{Webhooks: s}, 0, 0, 30*time.Second), 5)
+	const updates = 200
+	for i := range updates {
+		if r := call(vtn, "PUT", "/programs/"+ids[i%4], "bl", fmt.Sprintf(`{"programName":"q%d"}`, i)); r.status != http.StatusOK {
+			t.Fatalf("update %d: %d %s", i, r.status, r.body)
+		}
+	}
+	// At its share, a program of its with nothing waiting makes room with
+	// the oldest of another.
+	if r := call(vtn, "PUT", "/programs/"+ids[4], "bl", `{"programName":"last"}`); r.status != http.StatusOK {
+		t.Fatalf("update: %d %s", r.status, r.body)
+	}
+	eventually(t, "the other subscriber notified of every update", func() bool { return s.delivered() == updates+1 })
+	// One is with the webhook, 128 wait.
+	if n := statsOf(vtn).NotificationsDropped; n != updates+1-1-128 {
+		t.Errorf("NotificationsDropped = %d, want %d", n, updates+1-1-128)
+	}
+}
+
+// A webhook sender that does not return for one subscriber's callback URL
+// within NotificationTimeout is given up on for that subscriber only: the
+// notifications of another subscriber are all handed to it meanwhile.
+func TestOneSlowCallbackURLHoldsUpOnlyItsSubscriber(t *testing.T) {
+	s := &urlSender{hold: 2 * time.Second}
+	vtn, ids := newSubscribersVTN(t, bounded(server.Config{Webhooks: s}, 0, 0, 200*time.Millisecond), 6)
+	for i, id := range ids {
+		if r := call(vtn, "PUT", "/programs/"+id, "bl", fmt.Sprintf(`{"programName":"q%d"}`, i)); r.status != http.StatusOK {
+			t.Fatalf("update %d: %d %s", i, r.status, r.body)
+		}
+		eventually(t, "the other subscriber notified", func() bool { return s.delivered() == i+1 })
+		time.Sleep(300 * time.Millisecond)
+	}
+	st := statsOf(vtn)
+	if st.AbandonedCalls == 0 || st.NotificationsDropped == 0 {
+		t.Errorf("AbandonedCalls = %d, NotificationsDropped = %d, want the stuck subscriber's given up and dropped", st.AbandonedCalls, st.NotificationsDropped)
+	}
+}
+
+// When all is full and the subscriber with the most waiting makes room
+// with the last it had waiting for an object, the loss is told when that
+// object's turn comes.
+func TestLossOfALaneEmptiedForAnotherSubscriber(t *testing.T) {
+	t.Cleanup(server.SetHandoffQueue(1))
+	s := &urlSender{release: make(chan struct{})}
+	t.Cleanup(sync.OnceFunc(func() { close(s.release) }))
+	m := &lossRecorder{}
+	vtn, ids := newSubscribersVTN(t, bounded(server.Config{Webhooks: s, Metrics: m}, 0, 0, 30*time.Second), 2)
+	for i, id := range ids {
+		if r := call(vtn, "PUT", "/programs/"+id, "bl", fmt.Sprintf(`{"programName":"q%d"}`, i)); r.status != http.StatusOK {
+			t.Fatalf("update %d: %d %s", i, r.status, r.body)
+		}
+		eventually(t, "the other subscriber notified", func() bool { return s.delivered() == i+1 })
+	}
+	// Each time, the other subscriber's makes room with the one of bl
+	// waiting.
+	if n := statsOf(vtn).NotificationsDropped; n != 2 {
+		t.Errorf("NotificationsDropped = %d, want 2", n)
+	}
+	eventually(t, "the losses told", func() bool { return len(m.losses()) == 2 })
+	if l := m.losses(); l[0] != "PROGRAM 1" || l[1] != "PROGRAM 1" {
+		t.Errorf("losses told: %q", l)
 	}
 }

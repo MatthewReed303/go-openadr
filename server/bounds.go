@@ -65,11 +65,12 @@ type ServerStats struct {
 	// Authorizer had not decided about them within NotificationTimeout.
 	NotificationsUndecided uint64
 	// NotificationsDropped counts notifications not handed over: because
-	// too many were waiting for the same object and subscriber, or in all
-	// (the oldest is dropped, and the next one handed over says how many
-	// were lost before it: NotificationLossMetrics), or because a call of
-	// the same mechanism (Config.Webhooks, Config.MQTT) that was given up
-	// on had not returned yet. HandoffsDiscarded counts those still
+	// too many were waiting for the same object and subscriber, for the
+	// subscriber, or in all (the subscriber's oldest is dropped, and the
+	// next one handed over says how many were lost before it:
+	// NotificationLossMetrics), or because a call of the same mechanism
+	// (Config.Webhooks for the same subscriber, Config.MQTT) that was given
+	// up on had not returned yet. HandoffsDiscarded counts those still
 	// waiting when Shutdown had let the VTN hand over what waited for as
 	// long as it does.
 	NotificationsDropped, HandoffsDiscarded uint64

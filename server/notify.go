@@ -274,10 +274,10 @@ type ownedSender interface {
 // within the bound of a hand-off (see deliver).
 func (s *Server) sendWebhook(owner, url, token string, body []byte) {
 	if s.owned != nil {
-		s.deliver(&s.webhookGate, "WebhookSender.SendFor", func() { s.owned.SendFor(owner, url, token, body, ignoreResult) })
+		s.deliver(&s.webhookGate, owner, "WebhookSender.SendFor", func() { s.owned.SendFor(owner, url, token, body, ignoreResult) })
 		return
 	}
-	s.deliver(&s.webhookGate, "WebhookSender.Send", func() { s.webhooks.Send(url, token, body) })
+	s.deliver(&s.webhookGate, owner, "WebhookSender.Send", func() { s.webhooks.Send(url, token, body) })
 }
 
 // ignoreResult is the done function of a notification nobody waits for.
