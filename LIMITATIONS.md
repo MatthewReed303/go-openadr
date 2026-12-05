@@ -82,24 +82,24 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   resource of the same name is answered 409). Without a `storage.Conditional` collection, a write whose
   outcome the VTN did not learn can still be applied by the store after a
   later write.
-- The notifications of an object are handed over in the order of its
-  writes, by the write that finds the oldest of them ready. A `Send`,
-  `Publish` or `OnNotification` that is slow holds up the answer of that
-  write, which may be an earlier write of the same object, and the
-  notifications of the object after it; not other objects. The
-  notifications of an uncertain write are prepared and handed over on the
-  goroutine of its store call. With an `Outbox`, `Config.Now` gives the
-  time of each record while notifications are prepared, within
-  `NotificationTimeout`: a notification whose clock has not answered by
-  then is sent once, unrecorded.
-- With an `Outbox`, the outbox calls the `Outbox` and the `Store` with a
-  context that ends after `StoreTimeout`: one that does not honour its
-  context holds up the deliveries of every callback URL until it returns,
-  and `Shutdown` leaves it running (counted). It calls `SendConfirmed` or
-  `SendFor` of `Config.Webhooks` on its own goroutine and waits for it:
-  `webhook.Sender` returns at once; a sender of the application's that
-  blocks holds up the outbox. A write served while `Shutdown` runs may not
-  record its notifications.
+- The notifications waiting to be handed over are bounded: those of 64
+  writes per object and subscriber, and of 16384 writes in all, on 8
+  goroutines of the VTN's own; none of these can be configured. Past that
+  the oldest are dropped, counted (`ServerStats.NotificationsDropped`) and
+  announced with the next one handed over for that object and subscriber
+  (`NotificationLossMetrics`, `lost_before`); the subscriber is not told
+  over the mechanism itself. A `Send` or `Publish` of the application's that
+  has not returned within `NotificationTimeout` keeps its goroutine until
+  it returns, and until then the notifications of that mechanism are
+  dropped, counted. `Shutdown` discards those still waiting (counted).
+- With an `Outbox`, `Config.Now` gives the time of each record while
+  notifications are prepared, within `NotificationTimeout`: a notification
+  whose clock has not answered by then is sent once, unrecorded. A call of
+  the `Outbox`, the `Store` or the sender that the outbox gave up on keeps
+  its goroutine until it returns, and until then the outbox makes no other
+  call of its kind: what is recorded waits, and a notification that cannot
+  be recorded meanwhile is sent once, unrecorded. A write served while
+  `Shutdown` runs may not record its notifications.
 - `ServerStats.AbandonedCalls` counts calls given up, not those still
   running; `ShutdownAbandoned` counts per `Shutdown` or `Close` that ran
   out of time, so two of them count what they left twice.

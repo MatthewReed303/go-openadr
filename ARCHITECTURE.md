@@ -171,12 +171,22 @@ notifications and not the request. The delivery itself is handed to a
 The notifications of an object are handed over in the order of its writes
 (`server/order.go`). A write takes a ticket of its object while it holds
 the object's reservation, and hands the ticket in with its notifications
-once they are prepared; whichever write finds the oldest ticket of the
-object ready hands over what is ready, oldest first. A later write never
-waits for the preparation of an earlier one: it hands its ticket in and is
-answered, and the earlier write hands over both. A write whose store calls
-did not return within `Config.StoreTimeout` (`server/bounds.go`) keeps its
-reservation and its ticket until they do, and is notified, or not, then.
+once they are prepared, and is answered: it never waits for a hand-off.
+The ready tickets at the head of an object's queue are split by the
+subscriber they are for, and queued per object and subscriber; at most
+eight goroutines of the VTN's own make the hand-offs, the subscribers in
+turn and one goroutine per subscriber at a time, so that a subscriber with
+many notifications or a mechanism that is slow holds up that subscriber's
+notifications only. Those queues are bounded (64 writes per object and
+subscriber, 16384 in all); past that the oldest are dropped, counted and
+announced with the next one handed over (`lost_before`). The calls of the
+application's mechanisms (`Send`, `Publish`) are bounded by
+`Config.NotificationTimeout` (`server/bounded.go`): one that does not
+return is given up, and while it runs no other call of that mechanism is
+made. `OnNotification` is posted to the VTN's goroutine of observations. A
+write whose store calls did not return within `Config.StoreTimeout`
+(`server/bounds.go`) keeps its reservation and its ticket until they do,
+and is notified, or not, then.
 
 A notification is decided without a request and its token, so the store
 keeps with each subscription whether its client was Business Logic
@@ -192,7 +202,7 @@ clients choose, because they have to hold for the verification request and
 for every delivery alike. The server sees an interface with two methods and
 does not import the package; a sender that also has `SendFor` is given the
 client ID of each subscription with its notifications, and the Sender
-keeps each such owner to half of its workers and of what may wait.
+keeps each such owner to an eighth of its workers and of what may wait.
 
 The same package has the receiving side, `Handler`, so that both ends of
 the webhook binding are tested against each other in one place.
@@ -332,9 +342,14 @@ came after it for the same URL, so that the order survives failures and
 restarts. The sender stays what it was, a queue with retries in memory; it
 only tells the outbox what became of each delivery (`SendConfirmed`), and
 the done function it calls only hands that to the outbox: everything the
-outbox does, its calls of the store, its clock and its log entries
-included, runs on one goroutine of its own, so that none of it runs on the
-sender's goroutines.
+outbox does is directed from one goroutine of its own, so that none of it
+runs on the sender's goroutines. That goroutine takes the clients in turn,
+one step of a delivery each, and makes each call of the `Outbox`, the
+`Store`, the clock and the sender on a goroutine of its own within its
+bound (`StoreTimeout`, `NotificationTimeout`, a second for the clock): a
+call that does not return is given up and counted, and no other of its
+kind is made until it has returned (`server/bounded.go`). Its log entries
+are posted to the VTN's goroutine of observations.
 The outbox counts what the subscriptions of each client have recorded, in
 memory, and records nothing past `Limits.Deliveries` and `DeliveryBytes`;
 the count is set right against `Deliveries` on each round, so that what a

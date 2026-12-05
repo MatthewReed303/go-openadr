@@ -276,18 +276,22 @@ type Config struct {
 	// not returned by then is answered 504, and may still take effect. It
 	// keeps the object reserved until the store returns, and when it
 	// succeeds its notifications are sent then, in order. It also bounds
-	// each call of the Store and the Outbox that the VTN makes on a
-	// goroutine of its own, by way of the context it gives it. 10 seconds
+	// each call of the Store and the Outbox that the VTN makes for its
+	// outbox, each on a goroutine of its own: one that has not returned by
+	// then is given up and counted, whether or not it honours its context,
+	// and no other of its kind is made until it has returned. 10 seconds
 	// when zero or less. See ServerStats.
 	StoreTimeout time.Duration
 	// NotificationTimeout bounds the preparation of the notifications of
 	// one operation: the reads of the store they need and the decisions of
 	// the Authorizer about them, each made on a goroutine of its own. A
 	// notification that is not decided in time is not sent; a read that
-	// does not return in time costs the notifications that need it. The
-	// notifications of an object are sent in the order of its writes, and
-	// a write's wait for the earlier ones is bounded by it. 10 seconds when
-	// zero or less. See ServerStats.
+	// does not return in time costs the notifications that need it. It
+	// also bounds each call of Webhooks and of the MQTT Publisher that
+	// hands a notification over: one that has not returned by then is given
+	// up and counted, and until it returns the notifications of that
+	// mechanism are dropped and counted. 10 seconds when zero or less. See
+	// ServerStats.
 	NotificationTimeout time.Duration
 }
 ```
@@ -447,8 +451,9 @@ Where a client can see an effect, the callback for it comes first: the opening o
 
 ```go
 type MetricsExtensions struct {
-	Notification bool // NotificationMetrics
-	Socket       bool // SocketMetrics
+	Notification     bool // NotificationMetrics
+	Socket           bool // SocketMetrics
+	NotificationLoss bool // NotificationLossMetrics
 }
 ```
 
@@ -474,6 +479,21 @@ type NotificationDecision struct {
 
 NotificationDecision is the notification an AuthorizationRequest is about.
 
+### type NotificationLossMetrics
+
+```go
+type NotificationLossMetrics interface {
+	// OnNotificationsLost is called before a notification of an object
+	// is handed over for a subscriber, when lostBefore notifications of
+	// the same object for the same subscriber were dropped before it
+	// because too many were waiting to be handed over
+	// (ServerStats.NotificationsDropped).
+	OnNotificationsLost(object openadr.ObjectType, lostBefore int)
+}
+```
+
+NotificationLossMetrics is an optional extension of Metrics. Its callback runs on a goroutine of the VTN's own, with the other callbacks of the hand-offs (see NotificationMetrics).
+
 ### type NotificationMetrics
 
 ```go
@@ -486,7 +506,7 @@ type NotificationMetrics interface {
 }
 ```
 
-NotificationMetrics is an optional extension of Metrics. Its callback runs for the request that changed the object, without a lock of the VTN held, as those of Metrics do.
+NotificationMetrics is an optional extension of Metrics. Its callback runs on a goroutine of the VTN's own, one call at a time, with the log entries of the VTN's own goroutines, when a notification is handed over: after the request that changed the object may have been answered, and never while a hand-off or a response waits for it. At most 256 wait; past that they are dropped and counted (ServerStats.ObservationsDropped).
 
 ### type RateLimiter
 
@@ -630,6 +650,11 @@ type Server struct {
 
 	// observations writes the log entries of the VTN's own goroutines.
 
+	// lossMetrics is told of notifications dropped before a hand-off.
+
+	// The gates of the mechanisms of the application's and of the outbox's
+	// calls (see boundedCall).
+
 }
 ```
 
@@ -673,7 +698,7 @@ ServeHTTP implements http.Handler.
 func (s *Server) Shutdown(ctx context.Context) error
 ```
 
-Shutdown ends what the Server has running of its own: the WebSockets of its clients, which the HTTP server that serves it does not close when it shuts down, because those connections are no longer its own; the sending again of recorded notifications (Config.Outbox); and the log entries of its own goroutines. New WebSockets are refused after, and an Authorizer decision that allows refuses. The store calls of the VTN's own goroutines are given a context that ends now.
+Shutdown ends what the Server has running of its own: the WebSockets of its clients, which the HTTP server that serves it does not close when it shuts down, because those connections are no longer its own; the hand-offs of notifications, of which those still waiting are discarded and counted (ServerStats.HandoffsDiscarded); the sending again of recorded notifications (Config.Outbox); and the log entries and metrics of its own goroutines. New WebSockets are refused after, and an Authorizer decision that allows refuses. The store calls of the VTN's own goroutines are given a context that ends now.
 
 Shutdown waits for all of that to end, or for ctx to end: then it stops waiting, counts what it left running (ServerStats.ShutdownAbandoned), and returns ctx's error. It may be called more than once and from several goroutines at the same time, from a callback too.
 
@@ -711,6 +736,14 @@ type ServerStats struct {
 	// NotificationsUndecided counts notifications not sent because the
 	// Authorizer had not decided about them within NotificationTimeout.
 	NotificationsUndecided uint64
+	// NotificationsDropped counts notifications not handed over: because
+	// too many were waiting for the same object and subscriber, or in all
+	// (the oldest is dropped, and the next one handed over says how many
+	// were lost before it: NotificationLossMetrics), or because a call of
+	// the same mechanism (Config.Webhooks, Config.MQTT) that was given up
+	// on had not returned yet. HandoffsDiscarded counts those still
+	// waiting when Shutdown began.
+	NotificationsDropped, HandoffsDiscarded uint64
 	// ObservationsDropped counts log entries of the VTN's own goroutines
 	// (the outbox) that were dropped because 256 were waiting for the
 	// Logger; ObservationsDiscarded those still waiting when Shutdown ran
@@ -718,8 +751,9 @@ type ServerStats struct {
 	ObservationsDropped   uint64
 	ObservationsDiscarded uint64
 	// ShutdownAbandoned counts what a Shutdown (or Close) stopped waiting
-	// for when its context ended: the goroutine of the outbox, each
-	// WebSocket still being served, and a log entry being written.
+	// for when its context ended: the goroutine of the outbox, the
+	// hand-offs being made, each WebSocket still being served, and a log
+	// entry being written.
 	ShutdownAbandoned uint64
 }
 ```
@@ -776,10 +810,13 @@ type WebhookSender interface {
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
 	// bearerToken is empty when the subscription has none. It is called on
-	// a goroutine of its own while a write of the object waits for it: the
-	// one that changed it, or a later one that hands over the
-	// notifications of the object in the order of its writes. One that
-	// does not return normally is logged and costs that notification only.
+	// a goroutine of its own, after the write the notification is for may
+	// have been answered, in the order of the writes of the object, and no
+	// write waits for it: one that has not returned within
+	// Config.NotificationTimeout is given up and counted, and until it
+	// returns no other notification is handed to the sender (they are
+	// dropped and counted; see ServerStats). One that does not return
+	// normally is logged and costs that notification only.
 	// A sender that also has the method
 	//
 	//	SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))

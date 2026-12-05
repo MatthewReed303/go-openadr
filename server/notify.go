@@ -62,7 +62,7 @@ func (s *Server) notify(ctx context.Context, tk *ticket, op openadr.Operation, s
 // describe reads the store, it is called within the bound of the
 // preparation.
 func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation, kind openadr.ObjectType, describe func(context.Context) subject, reads bool) {
-	var work []func()
+	var work []handoff
 	// Handed in whatever happens: the writes after this one wait for it.
 	defer func() { s.handIn(tk, work) }()
 	if !s.notifies() {
@@ -101,7 +101,7 @@ func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation,
 type prep struct {
 	s    *Server
 	ctx  context.Context
-	work []func()
+	work []handoff
 }
 
 // newPrep starts a preparation for an operation whose request has ctx: it
@@ -230,9 +230,9 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 			case oo.Mechanism == openadr.MechanismWebSocket:
 				if s.sockets != nil {
 					client := rec.ClientID
-					p.work = append(p.work, func() {
+					p.work = append(p.work, handoff{owner: client, object: sub.kind, f: func() {
 						s.sockets.send(client, body, func() { s.notified(MechanismWebSocket, sub, op) })
-					})
+					}})
 				}
 			case s.webhooks != nil:
 				owner, subscriptionID, url, token := rec.ClientID, rec.ID, oo.CallbackURL, oo.BearerToken
@@ -240,17 +240,15 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 					// The delivery's ID and time are the write's; the
 					// clock is read within the bound of the preparation.
 					meta, merr := read(p, "Config.Now", func(context.Context) (openadr.Metadata, error) { return s.created() })
-					p.work = append(p.work, func() {
-						// Counted before it is handed over: a receiver
-						// is never ahead of the metrics.
+					p.work = append(p.work, handoff{owner: owner, object: sub.kind, f: func() {
 						s.notified(MechanismWebhook, sub, op)
 						s.outbox.add(owner, subscriptionID, url, token, body, meta, merr)
-					})
+					}})
 				} else {
-					p.work = append(p.work, func() {
+					p.work = append(p.work, handoff{owner: owner, object: sub.kind, f: func() {
 						s.notified(MechanismWebhook, sub, op)
 						s.sendWebhook(owner, url, token, body)
-					})
+					}})
 				}
 			}
 			// The callback URL of a WebSocket entry is empty.
@@ -272,15 +270,14 @@ type ownedSender interface {
 	SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
 }
 
-// sendWebhook hands a notification to the sender, without an outbox. On a
-// goroutine of its own: a sender that does not return normally costs this
-// notification only.
+// sendWebhook hands a notification to the sender, without an outbox,
+// within the bound of a hand-off (see deliver).
 func (s *Server) sendWebhook(owner, url, token string, body []byte) {
 	if s.owned != nil {
-		s.logger.CallIsolated("WebhookSender.SendFor", func() { s.owned.SendFor(owner, url, token, body, ignoreResult) })
+		s.deliver(&s.webhookGate, "WebhookSender.SendFor", func() { s.owned.SendFor(owner, url, token, body, ignoreResult) })
 		return
 	}
-	s.logger.CallIsolated("WebhookSender.Send", func() { s.webhooks.Send(url, token, body) })
+	s.deliver(&s.webhookGate, "WebhookSender.Send", func() { s.webhooks.Send(url, token, body) })
 }
 
 // ignoreResult is the done function of a notification nobody waits for.

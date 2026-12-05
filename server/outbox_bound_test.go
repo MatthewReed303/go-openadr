@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+
+package server_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/otfabric/go-openadr/server"
+	"github.com/otfabric/go-openadr/server/storage"
+)
+
+// pause waits d, or until ctx ends.
+func pause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// paced is storage.Memory as the outbox sees it, taking d for each call of
+// the Outbox and each read of a subscription, within its context.
+type paced struct {
+	*storage.Memory
+	d time.Duration
+}
+
+func (p paced) AddDelivery(ctx context.Context, d storage.Delivery) error {
+	if err := pause(ctx, p.d); err != nil {
+		return err
+	}
+	return p.Memory.AddDelivery(ctx, d)
+}
+
+func (p paced) RemoveDelivery(ctx context.Context, id string) error {
+	if err := pause(ctx, p.d); err != nil {
+		return err
+	}
+	return p.Memory.RemoveDelivery(ctx, id)
+}
+
+func (p paced) Deliveries(ctx context.Context) ([]storage.Delivery, error) {
+	if err := pause(ctx, p.d); err != nil {
+		return nil, err
+	}
+	return p.Memory.Deliveries(ctx)
+}
+
+func (p paced) DeliveriesTo(ctx context.Context, url string) ([]storage.Delivery, error) {
+	if err := pause(ctx, p.d); err != nil {
+		return nil, err
+	}
+	return p.Memory.DeliveriesTo(ctx, url)
+}
+
+func (p paced) Subscriptions() storage.Collection[storage.SubscriptionRecord, storage.SubscriptionFilter] {
+	return pacedSubscriptions{p.Memory.Subscriptions(), p.d}
+}
+
+type pacedSubscriptions struct {
+	storage.Collection[storage.SubscriptionRecord, storage.SubscriptionFilter]
+	d time.Duration
+}
+
+func (c pacedSubscriptions) Get(ctx context.Context, id string) (storage.SubscriptionRecord, error) {
+	if err := pause(ctx, c.d); err != nil {
+		return storage.SubscriptionRecord{}, err
+	}
+	return c.Collection.Get(ctx, id)
+}
+
+// retry is an error a ConfirmingSender gives for a notification to be
+// sent again later.
+type retry struct{}
+
+func (retry) Error() string   { return "try again later" }
+func (retry) Permanent() bool { return false }
+
+// unevenSender is a ConfirmingSender for which the callback URLs with
+// "busy" in them never answer, those with "later" answer at once that the
+// notification is to be sent again, and the others are delivered: when,
+// it sends on delivered.
+type unevenSender struct {
+	delivered chan time.Time
+}
+
+func (*unevenSender) Verify(context.Context, string) error { return nil }
+func (s *unevenSender) Send(url, token string, body []byte) {
+	s.SendConfirmed(url, token, body, func(error) {})
+}
+
+func (s *unevenSender) SendConfirmed(url, _ string, _ []byte, done func(error)) {
+	switch {
+	case strings.Contains(url, "busy"):
+	case strings.Contains(url, "later"):
+		go done(retry{})
+	default:
+		s.delivered <- time.Now()
+		go done(nil)
+	}
+}
+
+// The outbox takes the clients whose notifications it delivers in turn:
+// a client with many callback URLs, of which some never answer and some
+// want each notification again, holds up the delivery of another
+// client's notification by a turn, not by all of its own.
+func TestOutboxServesTheClientsInTurn(t *testing.T) {
+	mem := storage.NewMemory()
+	store := paced{mem, 10 * time.Millisecond}
+	sender := &unevenSender{delivered: make(chan time.Time, 16)}
+	vtn := newBoundedVTN(t, server.Config{Store: store, Outbox: store, Webhooks: sender, RedeliverEvery: time.Second})
+	for i := range 100 {
+		body := fmt.Sprintf(`{"clientName":"ven","objectOperations":[`+
+			`{"objects":["PROGRAM"],"operations":["CREATE"],"callbackUrl":"https://later%d.example/hook"},`+
+			`{"objects":["PROGRAM"],"operations":["CREATE"],"callbackUrl":"https://busy%d.example/hook"}]}`, i, i)
+		if r := call(vtn, "POST", "/subscriptions", "ven", body); r.status != 201 {
+			t.Fatalf("subscription %d: %d %s", i, r.status, r.body)
+		}
+	}
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "CREATE", "https://example.com/hook")
+	const bound = time.Second
+	for i := range 3 {
+		began := time.Now()
+		created(t, vtn, "/programs", fmt.Sprintf(`{"programName":"p%d"}`, i))
+		select {
+		case at := <-sender.delivered:
+			if took := at.Sub(began); took > bound {
+				t.Errorf("write %d: the other client's notification was delivered after %v, want within %v", i, took, bound)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("write %d: the other client's notification was not delivered", i)
+		}
+	}
+}
+
+// stuckReads is storage.Memory as the outbox sees it, whose Deliveries,
+// once armed, does not return until released, whatever its context says.
+type stuckReads struct {
+	*storage.Memory
+	armed            atomic.Bool
+	calls            atomic.Int32
+	entered, release chan struct{}
+}
+
+func (o *stuckReads) Deliveries(ctx context.Context) ([]storage.Delivery, error) {
+	o.read()
+	return o.Memory.Deliveries(ctx)
+}
+
+func (o *stuckReads) DeliveriesTo(ctx context.Context, url string) ([]storage.Delivery, error) {
+	o.read()
+	return o.Memory.DeliveriesTo(ctx, url)
+}
+
+// read counts the reads made before it is released, and is the one that
+// does not return when armed.
+func (o *stuckReads) read() {
+	select {
+	case <-o.release:
+		return
+	default:
+		o.calls.Add(1)
+	}
+	if o.armed.CompareAndSwap(true, false) {
+		close(o.entered)
+		<-o.release
+	}
+}
+
+// An outbox read that does not return, whatever its context says, is given
+// up at Config.StoreTimeout and counted. While it has not returned the
+// outbox makes no other such read (it costs one goroutine), and nothing
+// else waits for it: writes are answered at once, their notifications are
+// recorded, and the other mechanisms are notified. Once it has returned,
+// what was recorded is delivered.
+func TestOutboxReadThatDoesNotReturn(t *testing.T) {
+	mem := storage.NewMemory()
+	box := &stuckReads{Memory: mem, entered: make(chan struct{}), release: make(chan struct{})}
+	box.armed.Store(true)
+	release := sync.OnceFunc(func() { close(box.release) })
+	sender := &recordingHooks{}
+	pub := &publisher{}
+	const storeTimeout = 200 * time.Millisecond
+	vtn := newBoundedVTN(t, bounded(server.Config{Store: mem, Outbox: box, Webhooks: sender, RedeliverEvery: 10 * time.Millisecond,
+		MQTT: &server.MQTTConfig{Publisher: pub, URIs: []string{"mqtt://broker.example"}}}, 0, storeTimeout, 0))
+	t.Cleanup(release)
+	arrived(t, "the outbox reading what is recorded", box.entered)
+	eventually(t, "the read given up", func() bool { return statsOf(vtn).AbandonedCalls == 1 })
+
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "CREATE", "https://example.com/hook")
+	for i := range 3 {
+		began := time.Now()
+		created(t, vtn, "/programs", fmt.Sprintf(`{"programName":"p%d"}`, i))
+		if took := time.Since(began); took > storeTimeout {
+			t.Errorf("write %d was answered after %v", i, took)
+		}
+	}
+	settled(t, vtn)
+	if n := pending(t, mem); n != 3 {
+		t.Errorf("%d notifications recorded, want 3", n)
+	}
+	if got := pub.published(); len(slices.DeleteFunc(got, func(topic string) bool { return topic != "programs/create" })) != 3 {
+		t.Errorf("published %q, want the three programs", pub.published())
+	}
+	// Some rounds of the outbox pass.
+	time.Sleep(10 * storeTimeout / 4)
+	if n, a := box.calls.Load(), statsOf(vtn).AbandonedCalls; n != 1 || a != 1 {
+		t.Errorf("while the read had not returned, the outbox read %d times and gave up %d, want 1 and 1", n, a)
+	}
+	if got := sender.sent(); len(got) != 0 {
+		t.Errorf("delivered %d before the read returned", len(got))
+	}
+	release()
+	eventually(t, "what was recorded delivered", func() bool { return len(sender.sent()) == 3 && pending(t, mem) == 0 })
+}
+
+// stuckRecording is storage.Memory as the outbox sees it, whose
+// AddDelivery, once armed, does not return until released, whatever its
+// context says.
+type stuckRecording struct {
+	*storage.Memory
+	armed            atomic.Bool
+	calls            atomic.Int32
+	entered, release chan struct{}
+}
+
+func (o *stuckRecording) AddDelivery(ctx context.Context, d storage.Delivery) error {
+	o.calls.Add(1)
+	if o.armed.CompareAndSwap(true, false) {
+		close(o.entered)
+		<-o.release
+	}
+	return o.Memory.AddDelivery(ctx, d)
+}
+
+// Recording a notification that does not return, whatever its context
+// says, holds up no write. It is given up at Config.StoreTimeout and
+// counted; while it has not returned no other notification is recorded:
+// each is sent once, unrecorded, as without an outbox.
+func TestOutboxRecordingThatDoesNotReturn(t *testing.T) {
+	mem := storage.NewMemory()
+	box := &stuckRecording{Memory: mem, entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(box.release) })
+	sender := &recordingHooks{}
+	const storeTimeout = 200 * time.Millisecond
+	vtn := newBoundedVTN(t, bounded(server.Config{Store: mem, Outbox: box, Webhooks: sender, RedeliverEvery: time.Hour}, 0, storeTimeout, 0))
+	t.Cleanup(release)
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "CREATE", "https://example.com/hook")
+	box.armed.Store(true)
+	for i := range 3 {
+		began := time.Now()
+		created(t, vtn, "/programs", fmt.Sprintf(`{"programName":"p%d"}`, i))
+		if took := time.Since(began); took > storeTimeout {
+			t.Errorf("write %d was answered after %v", i, took)
+		}
+		if i == 0 {
+			arrived(t, "the recording", box.entered)
+			eventually(t, "the recording given up", func() bool { return statsOf(vtn).AbandonedCalls == 1 })
+		}
+	}
+	settled(t, vtn)
+	if n, a := box.calls.Load(), statsOf(vtn).AbandonedCalls; n != 1 || a != 1 {
+		t.Errorf("the outbox recorded %d times and gave up %d, want 1 and 1", n, a)
+	}
+	got := sender.sent()
+	if len(got) != 2 || !strings.Contains(got[0], `"p1"`) || !strings.Contains(got[1], `"p2"`) {
+		t.Errorf("sent %q, want p1 and p2, once each, unrecorded", got)
+	}
+	if r := call(vtn, "GET", "/programs", "bl", ""); r.status != http.StatusOK {
+		t.Errorf("GET: %d", r.status)
+	}
+}

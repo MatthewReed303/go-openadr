@@ -81,6 +81,19 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
+// settled waits until vtn has handed over the notifications of the writes
+// and reads it has answered, and made the observations they posted, for at
+// most 10 seconds.
+func settled(t *testing.T, vtn *server.Server) {
+	t.Helper()
+	eventually(t, "the notifications to be handed over", func() bool { return server.HandedOver(vtn) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.FlushObservations(vtn, ctx); err != nil {
+		t.Fatalf("waiting for the observations: %v", err)
+	}
+}
+
 // arrived waits for ch to be closed, for at most 10 seconds.
 func arrived(t *testing.T, what string, ch <-chan struct{}) {
 	t.Helper()
@@ -174,9 +187,11 @@ func (o *stuckOutbox) Deliveries(ctx context.Context) ([]storage.Delivery, error
 	return o.Memory.Deliveries(ctx)
 }
 
-// C11: Close returns within its bound while the outbox's reading of the
-// recorded notifications does not return, says so, and counts what it
-// left behind; once the reading returns, the outbox stops.
+// C11 and C6: the outbox reads the recorded notifications on a goroutine
+// of its own, within Config.StoreTimeout and until Shutdown: Close does not
+// wait for a read that does not return; it gives it up at once, counted
+// (ServerStats.AbandonedCalls), and the outbox stops. The read keeps its
+// goroutine until it returns, and no other is made meanwhile.
 func TestCloseIsBoundedWhileTheOutboxIsStuck(t *testing.T) {
 	mem := storage.NewMemory()
 	box := &stuckOutbox{Memory: mem, entered: make(chan struct{}), release: make(chan struct{})}
@@ -191,17 +206,18 @@ func TestCloseIsBoundedWhileTheOutboxIsStuck(t *testing.T) {
 	go func() { closed <- vtn.Close() }()
 	select {
 	case err := <-closed:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Close = %v, want the end of its bound", err)
+		if err != nil {
+			t.Errorf("Close = %v, want nil: the outbox stopped within the bound", err)
 		}
-		if took := time.Since(began); took < 4*time.Second {
-			t.Errorf("Close returned after %v, before its bound of 5s", took)
+		if took := time.Since(began); took > 2*time.Second {
+			t.Errorf("Close returned after %v, want it to give the read up at once", took)
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("Close did not return while the outbox was stuck")
 	}
-	if n := statsOf(vtn).ShutdownAbandoned; n != 1 {
-		t.Errorf("ShutdownAbandoned = %d, want 1", n)
+	st := statsOf(vtn)
+	if st.AbandonedCalls != 1 || st.ShutdownAbandoned != 0 {
+		t.Errorf("AbandonedCalls = %d, ShutdownAbandoned = %d, want 1 and 0", st.AbandonedCalls, st.ShutdownAbandoned)
 	}
 	release()
 }

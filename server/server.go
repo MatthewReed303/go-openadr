@@ -172,18 +172,22 @@ type Config struct {
 	// not returned by then is answered 504, and may still take effect. It
 	// keeps the object reserved until the store returns, and when it
 	// succeeds its notifications are sent then, in order. It also bounds
-	// each call of the Store and the Outbox that the VTN makes on a
-	// goroutine of its own, by way of the context it gives it. 10 seconds
+	// each call of the Store and the Outbox that the VTN makes for its
+	// outbox, each on a goroutine of its own: one that has not returned by
+	// then is given up and counted, whether or not it honours its context,
+	// and no other of its kind is made until it has returned. 10 seconds
 	// when zero or less. See ServerStats.
 	StoreTimeout time.Duration
 	// NotificationTimeout bounds the preparation of the notifications of
 	// one operation: the reads of the store they need and the decisions of
 	// the Authorizer about them, each made on a goroutine of its own. A
 	// notification that is not decided in time is not sent; a read that
-	// does not return in time costs the notifications that need it. The
-	// notifications of an object are sent in the order of its writes, and
-	// a write's wait for the earlier ones is bounded by it. 10 seconds when
-	// zero or less. See ServerStats.
+	// does not return in time costs the notifications that need it. It
+	// also bounds each call of Webhooks and of the MQTT Publisher that
+	// hands a notification over: one that has not returned by then is given
+	// up and counted, and until it returns the notifications of that
+	// mechanism are dropped and counted. 10 seconds when zero or less. See
+	// ServerStats.
 	NotificationTimeout time.Duration
 }
 
@@ -203,10 +207,13 @@ type WebhookSender interface {
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
 	// bearerToken is empty when the subscription has none. It is called on
-	// a goroutine of its own while a write of the object waits for it: the
-	// one that changed it, or a later one that hands over the
-	// notifications of the object in the order of its writes. One that
-	// does not return normally is logged and costs that notification only.
+	// a goroutine of its own, after the write the notification is for may
+	// have been answered, in the order of the writes of the object, and no
+	// write waits for it: one that has not returned within
+	// Config.NotificationTimeout is given up and counted, and until it
+	// returns no other notification is handed to the sender (they are
+	// dropped and counted; see ServerStats). One that does not return
+	// normally is logged and costs that notification only.
 	// A sender that also has the method
 	//
 	//	SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
@@ -293,6 +300,11 @@ type Server struct {
 	// observations writes the log entries of the VTN's own goroutines.
 	observations *lane.Lane
 	stats        stats
+	// lossMetrics is told of notifications dropped before a hand-off.
+	lossMetrics NotificationLossMetrics
+	// The gates of the mechanisms of the application's and of the outbox's
+	// calls (see boundedCall).
+	webhookGate, mqttGate, addGate, outboxGate, senderGate gate
 }
 
 // New returns a Server for cfg.
@@ -379,6 +391,7 @@ func newServer(cfg Config) (*Server, error) {
 		defer func() { s.outbox = newOutbox(s, cfg.Outbox, sender, cfg.NotificationTTL, cfg.RedeliverEvery) }()
 	}
 	s.notifications, _ = cfg.Metrics.(NotificationMetrics)
+	s.lossMetrics, _ = cfg.Metrics.(NotificationLossMetrics)
 	s.socketMetrics, _ = cfg.Metrics.(SocketMetrics)
 	if cfg.WebSocket != nil {
 		s.sockets = newSockets(*cfg.WebSocket)

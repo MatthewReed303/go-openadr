@@ -139,11 +139,12 @@ operation of the VTN (an unknown path, a method the path does not have) is
 WebSocket is answered when the WebSocket is open, with status 101: its
 duration is that of the handshake, not of the connection.
 
-The same value may implement two extensions:
+The same value may implement three extensions:
 
 | Interface | Callback | When |
 |---|---|---|
-| `server.NotificationMetrics` | `OnNotification(mechanism, object, operation)` | a notification is handed to a mechanism: `WEBHOOK`, `MQTT` or `WEBSOCKET`; once per webhook request, per message to the broker, per WebSocket. The notifications of an object are handed over in the order of its writes, so this may be called on the goroutine of another write of the same object, after the write it is for was answered |
+| `server.NotificationMetrics` | `OnNotification(mechanism, object, operation)` | a notification is handed to a mechanism: `WEBHOOK`, `MQTT` or `WEBSOCKET`; once per webhook request, per message to the broker, per WebSocket. It runs on the VTN's goroutine of observations, one call at a time with the log entries of the VTN's own goroutines, after the write it is for may have been answered; at most 256 wait, past which they are dropped and counted (`ObservationsDropped`) |
+| `server.NotificationLossMetrics` | `OnNotificationsLost(object, lostBefore)` | before the next notification of an object is handed over for a subscriber, when `lostBefore` of them were dropped because too many waited to be handed over (`ServerStats.NotificationsDropped`); also logged as a warning with `lost_before`. On the same goroutine as `OnNotification` |
 | `server.SocketMetrics` | `OnSocketOpened()`, `OnSocketClosed(reason)` | a client's WebSocket opens, and ends: `closed` (by the client, or lost), `slow` (its queue was full), `shutdown` |
 
 `OnNotification` says what the VTN *decided* to send. What became of it is
@@ -190,7 +191,7 @@ dropped.
 
 | Who | Method | Counters |
 |---|---|---|
-| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the outbox's `Outbox`, `Store` and `Now`); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the outbox; `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
+| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the calls of `Config.Webhooks` and the MQTT `Publisher` that hand a notification over after `NotificationTimeout`, the outbox's `Outbox`, `Store`, sender and `Now`); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `NotificationsDropped`: notifications not handed over, because too many waited for the same object and subscriber or in all, or because a call of the same mechanism that was given up on had not returned; `HandoffsDiscarded`: those still waiting when `Shutdown` began; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the VTN's own goroutines and `OnNotification` calls; `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
 | Webhook sender | `(*webhook.Sender).Stats()`, `webhook.SenderStats` | `Delivered`, `Failed`, `Dropped`; `AbandonedRequests`: requests of a `SenderConfig.HTTPClient` given up a second after their `Timeout`; `ObservationsDropped`, `ObservationsDiscarded`; `AbandonedCallbacks` |
 | MQTT publisher | `(*mqtt.Publisher).Stats()`, `mqtt.PublisherStats` | `Published`, `Dropped`, `Discarded` (given up by `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks` |
 | MQTT subscriber | `(*mqtt.Subscriber).Stats()`, `mqtt.SubscriberStats` | `Received`, `Delivered` (handed to `Notify`), `Dropped`, `Discarded` (received and not handed to `Notify` before `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks` |

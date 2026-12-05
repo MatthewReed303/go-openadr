@@ -39,7 +39,9 @@ import (
 // a write are made on a goroutine of their own, with the request's context
 // bounded by server.Config.StoreTimeout; the reads that prepare
 // notifications on goroutines of their own, within
-// server.Config.NotificationTimeout. A write reserves what it reads before
+// server.Config.NotificationTimeout; the calls of the VTN's outbox on
+// goroutines of their own, within StoreTimeout, given up whether or not
+// they honour their context. A write reserves what it reads before
 // it writes and what its write decides, from its first look at the store
 // to the end of its write: the object it replaces or deletes, the VEN of a
 // resource it creates or replaces, and, for a create that server.Limits
@@ -48,7 +50,7 @@ import (
 // a reservation another holds waits for it for at most
 // server.Config.WriteWait and as long as its request's context lets it,
 // and is then answered 503. A write whose store calls have not returned
-// within StoreTimeout is answered 503 and keeps its reservations until
+// within StoreTimeout is answered 504 and keeps its reservations until
 // they return. So a store call that blocks holds what that write reserved,
 // and no other write. A store may call the VTN, also to write, but not to
 // write what the write in progress reserved: that waits for it as any

@@ -209,9 +209,11 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 	}
 
 	// next runs from the loop, from a hand-off and, for what follows a
-	// settled delivery, from confirmed: any of them.
-	inNext := func() bool { return calledFrom("server.(*outbox).next") }
-	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
+	// settled delivery, from confirmed: any of them. The outbox makes its
+	// store calls on goroutines of their own, in closures of the function
+	// that makes them.
+	inNext := func() bool { return calledWithin("server.(*outbox).deliverNext.") }
+	inConfirmed := func() bool { return calledWithin("server.(*outbox).settle.") }
 	inAge := func() bool { return calledFrom("server.(*outbox).old.func1") }
 	reported := map[string]int{}
 	for i, site := range []struct {
@@ -244,7 +246,7 @@ func TestOutboxCallsThatDoNotReturnNormally(t *testing.T) {
 	}
 
 	// The loop's own reading of the outbox.
-	a.arm("Deliveries", func() bool { return calledFrom("server.(*outbox).round") })
+	a.arm("Deliveries", func() bool { return calledWithin("server.(*outbox).round.") })
 	h.WaitFailures(t, "Outbox.Deliveries", 2)
 
 	// A notification whose subscription is gone, given up and not
@@ -302,11 +304,13 @@ func TestOutboxCallsThatGoexit(t *testing.T) {
 		}
 	}
 	// next runs from the loop, from a hand-off and, for what follows a
-	// settled delivery, from confirmed: any of them.
-	inNext := func() bool { return calledFrom("server.(*outbox).next") }
-	inConfirmed := func() bool { return calledFrom("server.(*outbox).confirmed") }
+	// settled delivery, from confirmed: any of them. The outbox makes its
+	// store calls on goroutines of their own, in closures of the function
+	// that makes them.
+	inNext := func() bool { return calledWithin("server.(*outbox).deliverNext.") }
+	inConfirmed := func() bool { return calledWithin("server.(*outbox).settle.") }
 	inAge := func() bool { return calledFrom("server.(*outbox).old.func1") }
-	inRound := func() bool { return calledFrom("server.(*outbox).round") }
+	inRound := func() bool { return calledWithin("server.(*outbox).round.") }
 	for i, site := range []struct {
 		arm  string
 		when func() bool
@@ -396,9 +400,7 @@ func TestServerCallbacksThatDoNotReturnNormally(t *testing.T) {
 		t.Fatalf("%d %s", r.status, r.body)
 	}
 	// One for the webhook, one for the WebSocket.
-	if n := h.Failures("NotificationMetrics.OnNotification"); n != 2 {
-		t.Errorf("OnNotification reported %d times", n)
-	}
+	h.WaitFailures(t, "NotificationMetrics.OnNotification", 2)
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if msg, err := conn.ReadMessage(); err != nil || !strings.Contains(string(msg), `"eventName":"e"`) {
 		t.Errorf("the WebSocket was sent %s, %v", msg, err)
@@ -445,9 +447,9 @@ func (m *slowNotifications) OnNotification(mechanism string, _ openadr.ObjectTyp
 	}
 }
 
-// An OnNotification that blocks holds up the request it is called for, and
-// neither the WebSockets that open meanwhile nor the notifications of other
-// requests.
+// An OnNotification that blocks holds up nothing of the VTN's: not the
+// write it is called for, nor the WebSockets that open meanwhile, nor the
+// notifications of that write and of others, which go out in order.
 func TestNotificationHookDoesNotHoldUpOthers(t *testing.T) {
 	m := &slowNotifications{entered: make(chan struct{}), release: make(chan struct{})}
 	vtn := newServer(t, server.Config{WebSocket: &server.WebSocketConfig{}, Metrics: m})
@@ -477,6 +479,7 @@ func TestNotificationHookDoesNotHoldUpOthers(t *testing.T) {
 		call(vtn, "POST", "/events", "bl", `{"programID":"`+programID+`","eventName":"first"}`)
 	}()
 	within(t, "OnNotification", m.entered)
+	within(t, "the event OnNotification is called for", first)
 
 	opened := make(chan struct{})
 	go func() {
@@ -497,15 +500,12 @@ func TestNotificationHookDoesNotHoldUpOthers(t *testing.T) {
 	}()
 	within(t, "a second event", second)
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if msg, err := conn.ReadMessage(); err != nil || !strings.Contains(string(msg), `"eventName":"second"`) {
-		t.Errorf("while the first waits, the WebSocket was sent %s, %v", msg, err)
+	for _, name := range []string{"first", "second"} {
+		if msg, err := conn.ReadMessage(); err != nil || !strings.Contains(string(msg), `"eventName":"`+name+`"`) {
+			t.Errorf("while OnNotification waits, the WebSocket was sent %s, %v; want the event %q", msg, err, name)
+		}
 	}
-
 	release()
-	<-first
-	if msg, err := conn.ReadMessage(); err != nil || !strings.Contains(string(msg), `"eventName":"first"`) {
-		t.Errorf("after the first, the WebSocket was sent %s, %v", msg, err)
-	}
 }
 
 // opening is SocketMetrics whose first OnSocketOpened waits until released:
@@ -619,8 +619,9 @@ func (m *reentering) OnNotification(mechanism string, _ openadr.ObjectType, _ op
 }
 
 // L9: a metrics hook that calls the VTN it is called by. The request it
-// makes is served, and its notification is on the WebSocket before the one
-// the hook was called for, which is queued when the hook has returned.
+// makes is served. The hook is called once the notification it is about
+// was handed over: the WebSocket has that one first, then the one of the
+// request the hook made.
 func TestNotificationHookCallsTheVTN(t *testing.T) {
 	m := &reentering{answered: make(chan int, 1)}
 	vtn := newServer(t, server.Config{WebSocket: &server.WebSocketConfig{}, Metrics: m})
@@ -646,7 +647,7 @@ func TestNotificationHookCallsTheVTN(t *testing.T) {
 	}
 	defer func() { _ = conn.Close(ws.CloseNormal, "") }()
 	// Set before the first notification: the hook reads them on the
-	// goroutine of the request below.
+	// goroutine of the observations.
 	m.vtn, m.event = vtn, `{"programID":"`+programID+`","eventName":"second"}`
 
 	first := make(chan int, 1)
@@ -664,7 +665,7 @@ func TestNotificationHookCallsTheVTN(t *testing.T) {
 		}
 	}
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	for _, name := range []string{"second", "first"} {
+	for _, name := range []string{"first", "second"} {
 		if msg, err := conn.ReadMessage(); err != nil || !strings.Contains(string(msg), `"eventName":"`+name+`"`) {
 			t.Errorf("the WebSocket was sent %s, %v; want the event %q", msg, err, name)
 		}

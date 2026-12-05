@@ -48,13 +48,16 @@ type ConfirmingSender interface {
 // Delivery is at least once: a webhook may see a notification twice, when
 // its confirmation was lost with the process.
 //
-// The outbox does its work on a goroutine of its own: the sender's done
+// The outbox does its work from a goroutine of its own: the sender's done
 // function only hands the result to it, so that no store call, no clock
-// and no log entry runs on the sender's goroutines. Its calls of the Store
-// and the Outbox are given a context that ends after Config.StoreTimeout,
-// and when Shutdown starts; Config.Now, a call that cannot be given one,
-// is abandoned after a second (the URL is taken up again by the next
-// round). Its log entries are written on the observation lane.
+// and no log entry runs on the sender's goroutines. That goroutine takes
+// the clients in turn, one step of a delivery each (see post). It makes
+// each call of the Store, the Outbox, the sender and Config.Now on a
+// goroutine of its own, within Config.StoreTimeout, NotificationTimeout
+// and a second, and until Shutdown (see storeCall and boundedCall): a
+// call that does not return by then is given up and counted, and no other
+// of its kind is made until it has returned; the URL is taken up again by
+// a later round. Its log entries are written on the observation lane.
 //
 // What the subscriptions of one client keep recorded is bounded by
 // Limits.Deliveries and Limits.DeliveryBytes: a notification past either is
@@ -77,9 +80,12 @@ type outbox struct {
 	recorded map[string]recorded
 	loads    map[string]*load
 	tick     uint64
-	// events are what the goroutine of the outbox is to do next, in order;
-	// wake tells it there are some.
-	events   []func()
+	// events are what the goroutine of the outbox is to do next, by the
+	// client they are for, each client's in order; turn is the clients
+	// with events, in turn, one event each; wake tells the goroutine there
+	// are some.
+	events   map[string][]func()
+	turn     []string
 	wake     chan struct{}
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -95,21 +101,24 @@ func newOutbox(s *Server, store storage.Outbox, sender ConfirmingSender, ttl, ev
 	}
 	o := &outbox{s: s, store: store, sender: sender, ttl: ttl, every: every,
 		busy: map[string]bool{}, more: map[string]bool{}, recorded: map[string]recorded{}, loads: map[string]*load{},
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+		events: map[string][]func(){}, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	go o.run()
 	return o
 }
 
-// post hands f to the goroutine of the outbox, and reports whether it was
-// taken: not once the outbox is stopped. It is all a done function of the
-// sender does.
-func (o *outbox) post(f func()) bool {
+// post hands f, which is for client (see clientKey), to the goroutine of
+// the outbox, and reports whether it was taken: not once the outbox is
+// stopped. It is all a done function of the sender does.
+func (o *outbox) post(client string, f func()) bool {
 	o.mu.Lock()
 	if o.stopped() {
 		o.mu.Unlock()
 		return false
 	}
-	o.events = append(o.events, f)
+	if len(o.events[client]) == 0 {
+		o.turn = append(o.turn, client)
+	}
+	o.events[client] = append(o.events[client], f)
 	o.mu.Unlock()
 	select {
 	case o.wake <- struct{}{}:
@@ -128,21 +137,40 @@ func (o *outbox) stopped() bool {
 	}
 }
 
-// nextEvent takes the oldest of the events, nil when there is none or the
-// outbox is stopped.
+// nextEvent takes the oldest event of the next client in turn, nil when
+// there is none or the outbox is stopped: each event is one notification's
+// worth of work, so that the clients take turns at the outbox however many
+// callback URLs and notifications one of them has.
 func (o *outbox) nextEvent() func() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if len(o.events) == 0 || o.stopped() {
+	if len(o.turn) == 0 || o.stopped() {
 		return nil
 	}
-	f := o.events[0]
-	o.events[0] = nil
-	o.events = o.events[1:]
-	if len(o.events) == 0 {
-		o.events = nil
+	client := o.turn[0]
+	o.turn[0] = ""
+	o.turn = o.turn[1:]
+	queue := o.events[client]
+	f := queue[0]
+	queue[0] = nil
+	if len(queue) == 1 {
+		delete(o.events, client)
+	} else {
+		o.events[client] = queue[1:]
+		o.turn = append(o.turn, client)
 	}
 	return f
+}
+
+// clientOfDelivery is the key a recorded delivery is accounted under, or
+// that of its subscription when it is not accounted for.
+func (o *outbox) clientOfDelivery(d storage.Delivery) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if r, ok := o.recorded[d.ID]; ok {
+		return r.client
+	}
+	return clientKey("", d.SubscriptionID)
 }
 
 // recorded is a delivery as the outbox accounts for it.
@@ -168,12 +196,12 @@ func size(d storage.Delivery) int { return len(d.Body) + len(d.CallbackURL) + le
 // clientOf returns the key that the deliveries of a subscription are
 // accounted under, as recorded.
 func (o *outbox) clientOf(subscriptionID string) string {
-	var rec storage.SubscriptionRecord
-	var err error
-	ctx, cancel := o.s.storeContext()
-	defer cancel()
-	if o.call("Store.Subscriptions", func() { rec, err = o.s.store.Subscriptions().Get(ctx, subscriptionID) }) && err == nil {
-		return clientKey(rec.ClientID, subscriptionID)
+	r, ok := storeCall(o, "Store.Subscriptions", func(ctx context.Context) result[storage.SubscriptionRecord] {
+		v, err := o.s.store.Subscriptions().Get(ctx, subscriptionID)
+		return result[storage.SubscriptionRecord]{v, err}
+	})
+	if ok && r.err == nil {
+		return clientKey(r.v.ClientID, subscriptionID)
 	}
 	return clientKey("", subscriptionID)
 }
@@ -298,18 +326,25 @@ func (o *outbox) warn(msg string, d storage.Delivery, err error) {
 	o.s.warnLater(msg, slog.String("delivery", d.ID), slog.String("subscription", d.SubscriptionID), slog.Any("error", err))
 }
 
-// call calls the application's code that callback names, on the goroutine
-// of the outbox: the Outbox, the Store or the sender. It reports false
-// when that did not return normally, which is logged: the caller goes on
-// as after an error, and the notification stays recorded for the loop to
-// take up again.
-//
-// One that calls runtime.Goexit ends the goroutine: next, confirmed and run
-// release what they hold in deferred calls, and run starts again.
-func (o *outbox) call(callback string, f func()) bool {
-	fail := guard.Try(callback, f)
-	o.s.reportLater(fail)
-	return fail == nil
+// result is what a call of the Store or the Outbox returned.
+type result[T any] struct {
+	v   T
+	err error
+}
+
+// storeCall calls the Store or the Outbox for the goroutine of the outbox,
+// on a goroutine of its own, within Config.StoreTimeout (and until
+// Shutdown): one that does not return by then is abandoned and counted
+// (ServerStats.AbandonedCalls), and while it has not returned the outbox
+// makes no other such call. It reports false when the call did not return
+// normally in time, which is logged when it failed: the caller goes on as
+// after an error, and the notification stays recorded for the loop to take
+// up again.
+func storeCall[T any](o *outbox, callback string, f func(ctx context.Context) T) (T, bool) {
+	ctx, cancel := o.s.storeContext()
+	defer cancel()
+	v, out := boundedCall(o.s, &o.s.outboxGate, ctx, callback, f)
+	return v, out == callReturned
 }
 
 // errNowAbandoned is the error of a Config.Now that did not return within
@@ -356,18 +391,19 @@ func (o *outbox) add(owner, subscriptionID, callbackURL, bearerToken string, bod
 			return
 		}
 		ctx, cancel := o.s.storeContext()
-		var fail *guard.Failure
-		var ok bool
-		err, fail, ok = guard.Within(ctx, "Outbox.AddDelivery", func() error { return o.store.AddDelivery(ctx, d) })
+		var out callOutcome
+		err, out = boundedCall(o.s, &o.s.addGate, ctx, "Outbox.AddDelivery", func(ctx context.Context) error { return o.store.AddDelivery(ctx, d) })
 		cancel()
-		switch {
-		case fail != nil:
-			o.s.reportLater(fail)
+		switch out {
+		case callReturned:
+		case callFailed, callRefused:
+			// It was not recorded: an Outbox.AddDelivery that did not
+			// return in time still runs, and none other is made until it
+			// has returned.
 			err = errNotRecorded
-		case !ok:
+		case callAbandoned:
 			// It may be recorded yet: the loop accounts for it and takes
 			// it up then, and it is not sent now.
-			o.s.stats.abandoned.Add(1)
 			o.s.warnLater("openadr: a notification was not recorded in time and is sent only if it is recorded later",
 				slog.String("delivery", d.ID), slog.String("subscription", d.SubscriptionID))
 			o.forget(d.ID)
@@ -385,7 +421,7 @@ func (o *outbox) add(owner, subscriptionID, callbackURL, bearerToken string, bod
 		o.send(owner, callbackURL, bearerToken, body)
 		return
 	}
-	o.post(func() { o.pump(callbackURL) })
+	o.post(clientKey(owner, subscriptionID), func() { o.pump(callbackURL) })
 }
 
 // pump starts delivering what is recorded for a callback URL, unless that
@@ -450,19 +486,20 @@ func (o *outbox) deliverNext(callbackURL string, queue []storage.Delivery) {
 		default:
 		}
 		if len(queue) == 0 {
-			var err error
-			ctx, cancel := o.s.storeContext()
-			read := o.call("Outbox.Deliveries", func() { queue, err = o.deliveriesTo(ctx, callbackURL) })
-			cancel()
+			r, read := storeCall(o, "Outbox.Deliveries", func(ctx context.Context) result[[]storage.Delivery] {
+				v, err := o.deliveriesTo(ctx, callbackURL)
+				return result[[]storage.Delivery]{v, err}
+			})
 			if !read {
 				o.release(callbackURL)
 				return
 			}
-			if err != nil {
-				o.s.warnLater("openadr: the recorded notifications could not be read", slog.Any("error", err))
+			if r.err != nil {
+				o.s.warnLater("openadr: the recorded notifications could not be read", slog.Any("error", r.err))
 				o.release(callbackURL)
 				return
 			}
+			queue = r.v
 			if len(queue) == 0 {
 				if o.rest(callbackURL) {
 					return
@@ -482,15 +519,15 @@ func (o *outbox) deliverNext(callbackURL string, queue []storage.Delivery) {
 		if old {
 			give = "openadr: a notification is too old to be of use and is given up"
 		} else {
-			var rec storage.SubscriptionRecord
-			var err error
-			ctx, cancel := o.s.storeContext()
-			got := o.call("Store.Subscriptions", func() { rec, err = o.s.store.Subscriptions().Get(ctx, d.SubscriptionID) })
-			cancel()
+			r, got := storeCall(o, "Store.Subscriptions", func(ctx context.Context) result[storage.SubscriptionRecord] {
+				v, err := o.s.store.Subscriptions().Get(ctx, d.SubscriptionID)
+				return result[storage.SubscriptionRecord]{v, err}
+			})
 			if !got {
 				o.release(callbackURL)
 				return
 			}
+			rec, err := r.v, r.err
 			switch {
 			case errors.Is(err, openadr.ErrNotFound):
 				// Nobody is waiting for it any more.
@@ -508,16 +545,18 @@ func (o *outbox) deliverNext(callbackURL string, queue []storage.Delivery) {
 		}
 		if give != "" {
 			o.warn(give, d, nil)
-			ctx, cancel := o.s.storeContext()
-			removed := o.call("Outbox.RemoveDelivery", func() { _ = o.store.RemoveDelivery(ctx, d.ID) })
-			cancel()
+			_, removed := storeCall(o, "Outbox.RemoveDelivery", func(ctx context.Context) error { return o.store.RemoveDelivery(ctx, d.ID) })
 			if !removed {
 				o.release(callbackURL)
 				return
 			}
 			// Should it still be there, the loop accounts for it again.
 			o.forget(d.ID)
-			continue
+			// The next of the URL is the next turn of its client; once the
+			// outbox is stopped there is none.
+			rest := queue
+			o.post(o.clientOfDelivery(d), func() { o.next(callbackURL, rest) })
+			return
 		}
 
 		rest := queue
@@ -527,17 +566,28 @@ func (o *outbox) deliverNext(callbackURL string, queue []storage.Delivery) {
 		// The answer is handed to the goroutine of the outbox and nothing
 		// else is done with it on the sender's.
 		var settled atomic.Bool
+		client := o.clientOfDelivery(d)
 		done := func(err error) {
 			if settled.CompareAndSwap(false, true) {
-				o.post(func() { o.confirmed(callbackURL, d, rest, err) })
+				o.post(client, func() { o.confirmed(callbackURL, d, rest, err) })
 			}
 		}
-		var sent bool
+		// The sender, within the bound of a hand-off.
+		ctx, cancel := o.s.deliverContext()
+		var out callOutcome
 		if owned := o.s.owned; owned != nil {
-			sent = o.call("WebhookSender.SendFor", func() { owned.SendFor(owner, d.CallbackURL, d.BearerToken, d.Body, done) })
+			_, out = boundedCall(o.s, &o.s.senderGate, ctx, "WebhookSender.SendFor", func(context.Context) struct{} {
+				owned.SendFor(owner, d.CallbackURL, d.BearerToken, d.Body, done)
+				return struct{}{}
+			})
 		} else {
-			sent = o.call("ConfirmingSender.SendConfirmed", func() { o.sender.SendConfirmed(d.CallbackURL, d.BearerToken, d.Body, done) })
+			_, out = boundedCall(o.s, &o.s.senderGate, ctx, "ConfirmingSender.SendConfirmed", func(context.Context) struct{} {
+				o.sender.SendConfirmed(d.CallbackURL, d.BearerToken, d.Body, done)
+				return struct{}{}
+			})
 		}
+		cancel()
+		sent := out == callReturned
 		if !sent && settled.CompareAndSwap(false, true) {
 			o.release(callbackURL)
 		}
@@ -571,10 +621,7 @@ func (o *outbox) settle(callbackURL string, d storage.Delivery, rest []storage.D
 	if err != nil {
 		o.warn("openadr: a notification was refused for good and is given up", d, err)
 	}
-	var rerr error
-	ctx, cancel := o.s.storeContext()
-	removed := o.call("Outbox.RemoveDelivery", func() { rerr = o.store.RemoveDelivery(ctx, d.ID) })
-	cancel()
+	rerr, removed := storeCall(o, "Outbox.RemoveDelivery", func(ctx context.Context) error { return o.store.RemoveDelivery(ctx, d.ID) })
 	if !removed {
 		o.release(callbackURL)
 		return
@@ -655,25 +702,29 @@ func (o *outbox) loop() {
 
 // round takes up what is recorded and not on its way.
 func (o *outbox) round() {
-	var pending []storage.Delivery
-	var err error
 	o.mu.Lock()
 	o.tick++
 	tick := o.tick
 	o.mu.Unlock()
-	ctx, cancel := o.s.storeContext()
-	read := o.call("Outbox.Deliveries", func() { pending, err = o.store.Deliveries(ctx) })
-	cancel()
-	if err != nil {
-		o.s.warnLater("openadr: the recorded notifications could not be read", slog.Any("error", err))
-	} else if read {
-		o.reconcile(pending, tick)
+	r, read := storeCall(o, "Outbox.Deliveries", func(ctx context.Context) result[[]storage.Delivery] {
+		v, err := o.store.Deliveries(ctx)
+		return result[[]storage.Delivery]{v, err}
+	})
+	if !read {
+		return
 	}
+	if r.err != nil {
+		o.s.warnLater("openadr: the recorded notifications could not be read", slog.Any("error", r.err))
+		return
+	}
+	o.reconcile(r.v, tick)
+	// Each URL is taken up in a turn of its client.
 	seen := map[string]bool{}
-	for _, d := range pending {
+	for _, d := range r.v {
 		if !seen[d.CallbackURL] {
 			seen[d.CallbackURL] = true
-			o.pump(d.CallbackURL)
+			url := d.CallbackURL
+			o.post(o.clientOfDelivery(d), func() { o.pump(url) })
 		}
 	}
 }

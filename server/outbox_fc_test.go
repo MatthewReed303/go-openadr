@@ -131,6 +131,7 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 	if r := call(vtn, "POST", "/vens", "ven", `{"objectType":"VEN_VEN_REQUEST","venName":"v1"}`); r.status != 201 {
 		t.Fatalf("ven: %d %s", r.status, r.body)
 	}
+	settled(t, vtn)
 	if n := pending(t, file); n != most {
 		t.Errorf("one write recorded %d notifications, want %d", n, most)
 	}
@@ -138,6 +139,7 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 	if r := call(vtn, "POST", "/programs", "bl", `{"programName":"p1"}`); r.status != 201 {
 		t.Fatalf("program: %d %s", r.status, r.body)
 	}
+	settled(t, vtn)
 	if n := pending(t, file); n != most+1 {
 		t.Errorf("another client's notification was not recorded: %d pending", n)
 	}
@@ -154,6 +156,7 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 	if r := call(vtn, "POST", "/vens", "ven", `{"objectType":"VEN_VEN_REQUEST","venName":"v2"}`); r.status != 201 {
 		t.Fatalf("ven: %d %s", r.status, r.body)
 	}
+	settled(t, vtn)
 	if n := pending(t, file); n != most {
 		t.Errorf("after delivery a write recorded %d notifications, want %d", n, most)
 	}
@@ -180,6 +183,7 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 	if r := call(vtn, "POST", "/vens", "ven", `{"objectType":"VEN_VEN_REQUEST","venName":"v3"}`); r.status != 201 {
 		t.Fatalf("ven: %d %s", r.status, r.body)
 	}
+	settled(t, vtn)
 	if n := pending(t, file); n != most {
 		t.Errorf("after a restart a write recorded %d notifications more", n-most)
 	}
@@ -205,6 +209,7 @@ func TestOutboxBoundsTheBytesOneClientRecords(t *testing.T) {
 			t.Fatalf("ven: %d %s", r.status, r.body)
 		}
 	}
+	settled(t, vtn)
 	list, _ := mem.Deliveries(context.Background())
 	total := 0
 	for _, d := range list {

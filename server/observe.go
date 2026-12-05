@@ -60,14 +60,29 @@ const (
 )
 
 // NotificationMetrics is an optional extension of Metrics. Its callback
-// runs for the request that changed the object, without a lock of the VTN
-// held, as those of Metrics do.
+// runs on a goroutine of the VTN's own, one call at a time, with the log
+// entries of the VTN's own goroutines, when a notification is handed over:
+// after the request that changed the object may have been answered, and
+// never while a hand-off or a response waits for it. At most 256 wait;
+// past that they are dropped and counted (ServerStats.ObservationsDropped).
 type NotificationMetrics interface {
 	// OnNotification is called for every notification the VTN hands to a
 	// mechanism: one per webhook request queued, per message published to
 	// the broker, and per WebSocket it is queued for. What becomes of it
 	// after is for the metrics of the sender and the publisher to say.
 	OnNotification(mechanism string, object openadr.ObjectType, operation openadr.Operation)
+}
+
+// NotificationLossMetrics is an optional extension of Metrics. Its
+// callback runs on a goroutine of the VTN's own, with the other callbacks
+// of the hand-offs (see NotificationMetrics).
+type NotificationLossMetrics interface {
+	// OnNotificationsLost is called before a notification of an object
+	// is handed over for a subscriber, when lostBefore notifications of
+	// the same object for the same subscriber were dropped before it
+	// because too many were waiting to be handed over
+	// (ServerStats.NotificationsDropped).
+	OnNotificationsLost(object openadr.ObjectType, lostBefore int)
 }
 
 // Reasons a WebSocket ends, as SocketMetrics names them.
@@ -184,10 +199,14 @@ func (s *Server) observe(w http.ResponseWriter, r *http.Request) {
 	o.finish(o.status)
 }
 
-// notified reports a notification handed to a mechanism.
+// notified reports a notification handed to a mechanism, on the
+// observation lane: a callback that blocks holds up other callbacks and
+// log entries of the VTN's own goroutines, which are dropped and counted
+// past observationQueue, and never a hand-off or a response.
 func (s *Server) notified(mechanism string, sub subject, op openadr.Operation) {
-	if s.notifications != nil {
-		s.logger.CallIsolated("NotificationMetrics.OnNotification", func() { s.notifications.OnNotification(mechanism, sub.kind, op) })
+	if m := s.notifications; m != nil {
+		kind := sub.kind
+		s.observations.Post("NotificationMetrics.OnNotification", func() { m.OnNotification(mechanism, kind, op) })
 	}
 }
 

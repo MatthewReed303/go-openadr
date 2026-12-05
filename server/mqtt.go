@@ -133,10 +133,14 @@ func (p *prep) publish(op openadr.Operation, sub subject) {
 			NotificationDecision{Operation: op, Mechanism: MechanismMQTT, Topic: prefix + topic, VENID: ven.ID}) {
 			return
 		}
-		p.work = append(p.work, func() {
+		owner := ""
+		if ven != nil {
+			owner = ven.ClientID
+		}
+		p.work = append(p.work, handoff{owner: owner, object: sub.kind, f: func() {
 			s.notified(MechanismMQTT, sub, op)
-			s.logger.CallIsolated("MQTTPublisher.Publish", func() { s.mqtt.Publisher.Publish(prefix+topic, body) })
-		})
+			s.deliver(&s.mqttGate, "MQTTPublisher.Publish", func() { s.mqtt.Publisher.Publish(prefix+topic, body) })
+		}})
 	}
 	single := op != openadr.OperationCreate // an object has no topic for its own creation
 

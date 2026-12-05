@@ -86,10 +86,8 @@ func newSockets(cfg WebSocketConfig) *sockets {
 }
 
 // send queues a notification for every connection of a client. queued is
-// called for each connection it is queued for, before it is: by the time
-// a client reads a notification, it has been accounted for. queued runs
-// without the lock: a metrics hook that is slow holds up this send, and
-// neither the connections of other clients nor other sends.
+// called for each connection it is queued for, before it is, without the
+// lock; it posts the metrics hook (see notified) and does not wait for it.
 func (ss *sockets) send(clientID string, body []byte, queued func()) {
 	ss.mu.Lock()
 	var room []*socket

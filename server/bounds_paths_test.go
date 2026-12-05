@@ -37,8 +37,8 @@ func waitGoexit(t *testing.T, logs *guardtest.Handler, callback string) {
 }
 
 // A read has no place in the order of writes: with NotifyReads, the
-// notifications of a read are handed over at once, for objects and for
-// subscriptions alike.
+// notifications of a read are handed over without waiting for a ticket,
+// for objects and for subscriptions alike.
 func TestReadsAreNotifiedAtOnce(t *testing.T) {
 	sender := &recordingHooks{}
 	vtn := newBoundedVTN(t, server.Config{Store: storage.NewMemory(), Webhooks: sender, NotifyReads: true})
@@ -54,6 +54,7 @@ func TestReadsAreNotifiedAtOnce(t *testing.T) {
 		if r := call(vtn, "GET", path, "bl", ""); r.status != 200 {
 			t.Fatalf("GET %s: %d %s", path, r.status, r.body)
 		}
+		settled(t, vtn)
 		if got := sender.sent(); len(got) != before+1 || !strings.Contains(got[before], `"READ"`) {
 			t.Errorf("GET %s notified %q", path, got[before:])
 		}
@@ -165,6 +166,7 @@ func TestPublishingWhenTheVENsCannotBeRead(t *testing.T) {
 		}
 		vens.armed.Store(true)
 		created(t, vtn, "/programs", `{"programName":"p"}`)
+		settled(t, vtn)
 		got := pub.published()
 		if len(got) == 0 || got[len(got)-1] != "programs/create" {
 			t.Errorf("clientsOnly=%v: published %q", clientsOnly, got)
@@ -327,12 +329,14 @@ func TestRecordingANotificationThatFails(t *testing.T) {
 	box.panics.Store(true)
 	created(t, vtn, "/programs", `{"programName":"first"}`)
 	logs.WaitFailures(t, "Outbox.AddDelivery", 1)
+	settled(t, vtn)
 	if got := sender.sent(); len(got) != 1 || !strings.Contains(got[0], `"first"`) || pending(t, mem) != 0 {
 		t.Errorf("sent %q with %d recorded, want the notification sent once, unrecorded", got, pending(t, mem))
 	}
 
 	box.stalls.Store(true)
 	created(t, vtn, "/programs", `{"programName":"second"}`)
+	settled(t, vtn)
 	if n := statsOf(vtn).AbandonedCalls; n != 1 {
 		t.Errorf("AbandonedCalls = %d, want 1", n)
 	}
@@ -370,6 +374,38 @@ func TestOutboxReadOfAURLThatFails(t *testing.T) {
 	created(t, vtn, "/programs", `{"programName":"p"}`)
 	eventually(t, "the notification delivered after all", func() bool { return len(sender.sent()) == 1 && pending(t, mem) == 0 })
 	logs.Wait(t, "the failure logged", func([]guardtest.Entry) bool { return warnings(logs, "could not be read") == 1 })
+}
+
+// roundFails is storage.Memory whose Deliveries, the outbox's reading of
+// all that is recorded, fails until released.
+type roundFails struct {
+	*storage.Memory
+	failing atomic.Bool
+}
+
+func (o *roundFails) Deliveries(ctx context.Context) ([]storage.Delivery, error) {
+	if o.failing.Load() {
+		return nil, errors.New("the journal cannot be read")
+	}
+	return o.Memory.Deliveries(ctx)
+}
+
+// When what is recorded cannot be read in a round of the outbox, that is
+// logged, and a later round takes it up.
+func TestOutboxRoundThatFails(t *testing.T) {
+	mem := storage.NewMemory()
+	box := &roundFails{Memory: mem}
+	box.failing.Store(true)
+	sender := &recordingHooks{}
+	logs := guardtest.NewHandler()
+	if err := mem.AddDelivery(context.Background(), storage.Delivery{ID: "d-left", SubscriptionID: "gone",
+		CallbackURL: "https://example.com/gone", Body: []byte(`{}`), Created: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	newBoundedVTN(t, server.Config{Store: mem, Outbox: box, Webhooks: sender, Logger: logs.Logger(), RedeliverEvery: 10 * time.Millisecond})
+	logs.Wait(t, "the failure logged", func([]guardtest.Entry) bool { return warnings(logs, "could not be read") >= 1 })
+	box.failing.Store(false)
+	eventually(t, "what was left taken up", func() bool { return pending(t, mem) == 0 })
 }
 
 // closingMetrics are Metrics whose OnSocketClosed does not return until
