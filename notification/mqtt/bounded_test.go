@@ -12,7 +12,9 @@ import (
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
+	"github.com/otfabric/go-openadr/internal/guard"
 	imqtt "github.com/otfabric/go-openadr/internal/mqtt"
+	"github.com/otfabric/go-openadr/internal/mqtttest"
 )
 
 const boundBroker = "mqtt://broker.test:1883"
@@ -334,4 +336,124 @@ func TestSubscriberShutdownWhileDialBlocks(t *testing.T) {
 		releaseDial()
 		synctest.Wait()
 	})
+}
+
+// connectingDial replaces dialBroker for the test: an attempt connects to
+// broker, hands the connection to conns, and returns it when its context
+// ends or, with hold, only when the returned release is called.
+func connectingDial(t *testing.T, broker string, hold bool) (conns chan *imqtt.Conn, release func()) {
+	t.Helper()
+	conns = make(chan *imqtt.Conn, 1)
+	gate := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	saved := dialBroker
+	dialBroker = func(ctx context.Context, _ string, o imqtt.Options) (*imqtt.Conn, error) {
+		c, err := imqtt.Dial(context.Background(), broker, o)
+		if err != nil {
+			return nil, err
+		}
+		conns <- c
+		if hold {
+			<-gate
+		} else {
+			<-ctx.Done()
+		}
+		return c, nil
+	}
+	t.Cleanup(func() { release(); dialBroker = saved })
+	return conns, release
+}
+
+// returnAtTheBound makes a connection attempt return as it is given up.
+func returnAtTheBound(t *testing.T) {
+	t.Helper()
+	saved := atDialBound
+	atDialBound = func(done chan dialResult) { r := <-done; done <- r }
+	t.Cleanup(func() { atDialBound = saved })
+}
+
+// A connection attempt that returns as its bound passes is not given up:
+// its result is the dial's.
+func TestDialReturnsAtItsBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fakeDial(t, false)
+		returnAtTheBound(t)
+		var d dialer
+		if _, err := d.dial(nil, boundBroker, imqtt.Options{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("dial = %v, want the attempt's own error", err)
+		}
+		if d.abandoned.Load() != 0 || d.total.Load() != 0 {
+			t.Errorf("abandoned %d, total %d; want none", d.abandoned.Load(), d.total.Load())
+		}
+	})
+}
+
+// A connection that an attempt makes as the Publisher or Subscriber stops
+// is closed, and the dial says it stopped.
+func TestDialClosesTheConnectionOfAStoppedAttempt(t *testing.T) {
+	broker, err := mqtttest.Start(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	conns, _ := connectingDial(t, broker.URL(), false)
+	returnAtTheBound(t)
+	var d dialer
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.dial(stop, broker.URL(), imqtt.Options{ClientID: "stopped"})
+		done <- err
+	}()
+	c := <-conns
+	close(stop)
+	if err := <-done; !errors.Is(err, errStopped) {
+		t.Errorf("dial = %v, want errStopped", err)
+	}
+	<-c.Done()
+	if d.abandoned.Load() != 0 || d.total.Load() != 0 {
+		t.Errorf("abandoned %d, total %d; want none", d.abandoned.Load(), d.total.Load())
+	}
+}
+
+// A connection that an attempt given up on makes when it returns is
+// closed.
+func TestDialClosesTheConnectionOfAnAbandonedAttempt(t *testing.T) {
+	broker, err := mqtttest.Start(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	conns, release := connectingDial(t, broker.URL(), true)
+	var d dialer
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.dial(stop, broker.URL(), imqtt.Options{ClientID: "abandoned"})
+		done <- err
+	}()
+	c := <-conns
+	close(stop)
+	if err := <-done; !errors.Is(err, errStopped) {
+		t.Errorf("dial = %v, want errStopped", err)
+	}
+	if d.abandoned.Load() != 1 || d.total.Load() != 1 {
+		t.Errorf("abandoned %d, total %d while the attempt runs; want 1, 1", d.abandoned.Load(), d.total.Load())
+	}
+	release()
+	<-c.Done()
+}
+
+// A Broker.TLS callback that panics fails the attempt, with the panic.
+func TestDialOfATLSCallbackThatPanics(t *testing.T) {
+	saved := dialBroker
+	dialBroker = func(context.Context, string, imqtt.Options) (*imqtt.Conn, error) { panic("tls") }
+	defer func() { dialBroker = saved }()
+	var d dialer
+	_, err := d.dial(nil, boundBroker, imqtt.Options{})
+	var fail *guard.Failure
+	if !errors.As(err, &fail) || fail.Value() != "tls" {
+		t.Errorf("dial = %v, want the panic of the callback", err)
+	}
 }

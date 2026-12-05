@@ -154,6 +154,18 @@ type dialer struct {
 	total     atomic.Uint64
 }
 
+// dialResult is what a connection attempt returns.
+type dialResult struct {
+	conn *imqtt.Conn
+	err  error
+}
+
+// atDialBound is called when the bound of a connection attempt has passed,
+// or stop was closed, before the attempt is given up, with the channel of
+// its result; the tests replace it, to have the attempt return at that
+// moment.
+var atDialBound = func(chan dialResult) {}
+
 // dial makes one connection attempt, and waits for it until it ends,
 // dialTimeout passes or stop is closed.
 func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt.Conn, error) {
@@ -165,17 +177,13 @@ func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt
 	if d.abandoned.Load() > 0 {
 		return nil, errDialRunning
 	}
-	type result struct {
-		conn *imqtt.Conn
-		err  error
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
-	done := make(chan result, 1)
+	done := make(chan dialResult, 1)
 	// 0: running, 1: returned, 2: abandoned.
 	var state atomic.Int32
 	go func() {
-		r := result{err: errors.New("mqtt: the connection attempt did not return normally")}
+		r := dialResult{err: errors.New("mqtt: the connection attempt did not return normally")}
 		defer func() {
 			if !state.CompareAndSwap(0, 1) {
 				if r.conn != nil {
@@ -198,18 +206,13 @@ func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt
 		stopped = true
 		cancel()
 	}
-	// The dial ends with its context, unless the application's code holds
-	// it.
-	select {
-	case r := <-done:
-		if stopped && r.conn != nil {
-			_ = r.conn.Close()
-			return nil, errStopped
-		}
-		return r.conn, r.err
-	default:
-	}
+	atDialBound(done)
+	// Counted before it is given up, so that the attempt, which uncounts
+	// it when it returns, never makes the count negative.
+	d.abandoned.Add(1)
 	if !state.CompareAndSwap(0, 2) {
+		// It returned as its bound passed or as stop was closed.
+		d.abandoned.Add(-1)
 		r := <-done
 		if stopped && r.conn != nil {
 			_ = r.conn.Close()
@@ -217,7 +220,6 @@ func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt
 		}
 		return r.conn, r.err
 	}
-	d.abandoned.Add(1)
 	d.total.Add(1)
 	if stopped {
 		return nil, errStopped
@@ -535,16 +537,12 @@ func (p *Publisher) Close(ctx context.Context) error {
 // closeLimit is the most Close and Shutdown wait, whatever their context.
 const closeLimit = 30 * time.Second
 
-// stopGrace is how long Close waits for the Publisher's goroutine once it
-// was told to stop: it closes its connection, within 2 seconds, and ends.
-const stopGrace = 5 * time.Second
-
 // wait waits until run has ended, or until ctx or closeLimit ends: then
 // what is queued, and a PUBLISH waiting for its acknowledgement, are given
-// up, and it waits for run, which then closes its connection and ends, for
-// at most stopGrace. A connection attempt in progress runs on a goroutine of
-// its own, which run does not wait for. Then it closes the lane of the
-// Metrics within ctx.
+// up, and it waits for run, which runs no code of the application: it
+// closes its connection, within 2 seconds, and ends. A connection attempt
+// in progress runs on a goroutine of its own, which run does not wait for.
+// Then it closes the lane of the Metrics within ctx.
 func (p *Publisher) wait(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, closeLimit)
 	defer cancel()
@@ -555,12 +553,7 @@ func (p *Publisher) wait(ctx context.Context) error {
 			close(p.stop)
 			p.running.cancel()
 		})
-		grace := time.NewTimer(stopGrace)
-		select {
-		case <-p.done:
-		case <-grace.C:
-		}
-		grace.Stop()
+		<-p.done
 	}
 	if err := p.obs.lane.Close(ctx); err != nil {
 		return err

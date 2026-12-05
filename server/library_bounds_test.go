@@ -44,7 +44,12 @@ type lbResponse struct {
 }
 
 func lbCall(h http.Handler, method, target, token, body, remote string) lbResponse {
-	req := httptest.NewRequestWithContext(context.Background(), method, target, strings.NewReader(body))
+	return lbCallContext(context.Background(), h, method, target, token, body, remote)
+}
+
+// lbCallContext is lbCall with the request's context.
+func lbCallContext(ctx context.Context, h http.Handler, method, target, token, body, remote string) lbResponse {
+	req := httptest.NewRequestWithContext(ctx, method, target, strings.NewReader(body))
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -293,6 +298,45 @@ func TestRequestDecisionsHaveALibraryBound(t *testing.T) {
 	}
 }
 
+// A decision hook of a request whose context ends before the hook returns
+// refuses the request when the context ends, without waiting for the
+// hook: the request is not served, and the call is counted until it
+// returns.
+func TestRequestDecisionsEndWithTheirRequest(t *testing.T) {
+	for _, tc := range decisionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := newLBGate()
+				defer g.open()
+				vtn := lbVTN(t, tc.cfg(g))
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				answer := make(chan lbResponse, 1)
+				go func() { answer <- lbCallContext(ctx, vtn, tc.method, tc.path, tc.token, tc.body, "") }()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				select {
+				case r := <-answer:
+					if r.status < 400 {
+						t.Errorf("answer = %d %s, want a refusal", r.status, r.body)
+					}
+				default:
+					t.Errorf("2s (fake time) after a request whose context ended after 1s, while its %s blocks, it is not answered", tc.name)
+					g.open()
+					<-answer
+					return
+				}
+				if st := tc.stats(vtn.DecisionStats()); st != (server.DecisionStats{Running: 1, Abandoned: 1, AbandonedTotal: 1}) {
+					t.Errorf("DecisionStats while the call runs = %+v", st)
+				}
+				g.open()
+				synctest.Wait()
+				_ = vtn.Close()
+			})
+		})
+	}
+}
+
 // The calls of a decision hook from one source keep their places until
 // they return: past 64 of them, a request from that source is refused
 // without a call, while one from another source is still decided.
@@ -491,4 +535,11 @@ func TestWriteStoreCallsHaveABudget(t *testing.T) {
 		}
 		_ = vtn.Close()
 	})
+}
+
+// A DecisionTimeout above MaxDecisionTimeout is refused.
+func TestDecisionTimeoutHasAMaximum(t *testing.T) {
+	if _, err := server.New(server.Config{Validator: auth.ValidatorFunc(lbTokens), TokenURL: "https://idp.example/token", DecisionTimeout: server.MaxDecisionTimeout + time.Nanosecond}); err == nil {
+		t.Error("New accepted a DecisionTimeout above MaxDecisionTimeout")
+	}
 }

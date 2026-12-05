@@ -85,3 +85,15 @@ func TestTokenWaitHasALibraryBound(t *testing.T) {
 		}
 	})
 }
+
+// A client without Credentials makes no token requests: its TokenStats are
+// zero.
+func TestTokenStatsWithoutCredentials(t *testing.T) {
+	ven, err := client.NewVEN(client.Config{BaseURL: "https://vtn.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := ven.TokenStats(); st != (client.TokenStats{}) {
+		t.Errorf("TokenStats = %+v, want zero", st)
+	}
+}

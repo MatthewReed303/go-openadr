@@ -243,9 +243,14 @@ const boundNotification = `{"objectType":"PROGRAM","operation":"CREATE","object"
 // a goroutine of its own, with a context that never ends; the channel
 // gets the status of its answer.
 func serveNotification(h http.Handler, remote string) <-chan int {
+	return serveNotificationContext(context.Background(), h, remote)
+}
+
+// serveNotificationContext is serveNotification with the request's context.
+func serveNotificationContext(ctx context.Context, h http.Handler, remote string) <-chan int {
 	answer := make(chan int, 1)
 	go func() {
-		req := httptest.NewRequestWithContext(context.Background(), "POST", "/", strings.NewReader(boundNotification))
+		req := httptest.NewRequestWithContext(ctx, "POST", "/", strings.NewReader(boundNotification))
 		req.Header.Set("Authorization", "Bearer tok")
 		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = remote
@@ -344,5 +349,73 @@ func TestHandlerAuthorizeHasAShareBySource(t *testing.T) {
 		if st := h.DecisionStats(); st.Running != 0 || st.Late != share {
 			t.Errorf("DecisionStats after the calls returned = %+v, want Running 0, Late %d", st, share)
 		}
+	})
+}
+
+// An Authorize that has not returned when the request's context ends
+// refuses the notification with 503 then, with
+// NotificationDecisionEnded; Notify is not called, and the call is counted
+// until it returns. A DecisionTimeout above MaxDecisionTimeout is
+// MaxDecisionTimeout.
+func TestHandlerAuthorizeEndsWithItsRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		open := func() { releaseOnce.Do(func() { close(release) }) }
+		defer open()
+		var notified atomic.Int32
+		var reports []webhook.NotificationReport
+		var mu sync.Mutex
+		h := &webhook.Handler{BearerToken: "tok", DecisionTimeout: time.Hour,
+			Authorize: func(context.Context, *webhook.NotificationRequest) error { <-release; return nil },
+			Notify:    func(context.Context, openadr.Notification) error { notified.Add(1); return nil },
+			OnNotification: func(r webhook.NotificationReport) {
+				mu.Lock()
+				defer mu.Unlock()
+				reports = append(reports, r)
+			}}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*webhook.MaxDecisionTimeout)
+		defer cancel()
+		answer := serveNotificationContext(ctx, h, "192.0.2.1:1234")
+		time.Sleep(webhook.MaxDecisionTimeout + time.Second)
+		synctest.Wait()
+		select {
+		case status := <-answer:
+			if status != http.StatusServiceUnavailable {
+				t.Errorf("answer = %d, want 503", status)
+			}
+			mu.Lock()
+			if len(reports) != 1 || reports[0].Outcome != webhook.NotificationDecisionTimedOut {
+				t.Errorf("reports = %+v, want one NotificationDecisionTimedOut", reports)
+			}
+			reports = nil
+			mu.Unlock()
+		default:
+			t.Fatalf("MaxDecisionTimeout after a notification whose Authorize blocks, with a DecisionTimeout of an hour, it is not answered")
+		}
+		answer = serveNotificationContext(ctx, h, "192.0.2.2:1234")
+		time.Sleep(webhook.MaxDecisionTimeout)
+		synctest.Wait()
+		select {
+		case status := <-answer:
+			if status != http.StatusServiceUnavailable {
+				t.Errorf("answer = %d, want 503", status)
+			}
+		default:
+			t.Fatalf("after its context ended, a notification whose Authorize blocks is not answered")
+		}
+		if notified.Load() != 0 {
+			t.Errorf("Notify was called for a notification Authorize did not decide")
+		}
+		mu.Lock()
+		if len(reports) != 1 || reports[0].Outcome != webhook.NotificationDecisionEnded || !errors.Is(reports[0].Err, webhook.ErrDecisionEnded) {
+			t.Errorf("reports = %+v, want one NotificationDecisionEnded with ErrDecisionEnded", reports)
+		}
+		mu.Unlock()
+		if st := h.DecisionStats(); st != (webhook.DecisionStats{Running: 2, Abandoned: 2, AbandonedTotal: 2}) {
+			t.Errorf("DecisionStats while they run = %+v", st)
+		}
+		open()
+		synctest.Wait()
 	})
 }
