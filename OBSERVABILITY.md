@@ -182,21 +182,30 @@ the counters below that grows.
 What a component gave up waiting for, dropped or discarded is counted by
 the component itself, whether or not it has a `Metrics` or a `Logger`, and
 read with its `Stats` method. The counts start at zero when the component
-is made and only grow, but for `AbandonedCallbacks` and
-`AbandonedLogCalls`: those are the callbacks that a `Close` stopped
-waiting for and that are still running, and go back to zero when they
-return. `Stats` is up to date when the call that counted returns; the
+is made and only grow, but for the gauges `AbandonedCallbacks`,
+`AbandonedLogCalls`, `AbandonedDials`, `AbandonedRequestsRunning`,
+`AbandonedCallsRunning`, the `Running` and `Abandoned` of `DecisionStats`
+and the `AbandonedFetches` and `AbandonedClockCalls` of `auth.JWTStats` and
+`client.TokenStats`: those are calls given up on that are still running,
+and go back to zero when they return. Each has a cumulative count beside it
+that never decreases (`AbandonedCallbacksTotal`, `AbandonedLogCallsTotal`,
+`AbandonedDialsTotal`, `AbandonedRequests`, `AbandonedCalls`,
+`AbandonedTotal`, `AbandonedFetchesTotal`, `AbandonedClockCallsTotal`). `Stats` is up to date when the call that counted returns; the
 Metrics callbacks that report the same events come after it, and may be
 dropped.
 
 | Who | Method | Counters |
 |---|---|---|
-| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the calls of `Config.Webhooks` and the MQTT `Publisher` that hand a notification over after `NotificationTimeout`, the outbox's `Outbox`, `Store`, sender and `Now`); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `NotificationsDropped`: notifications not handed over, because too many waited for the same object and subscriber, for the subscriber or in all, or because a call of the same mechanism (of the webhook sender: for the same subscriber, or 8 in all) that was given up on had not returned; `HandoffsDiscarded`: those still waiting after `Shutdown` had let them be handed over for up to 2 seconds; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the VTN's own goroutines and `OnNotification` calls; `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
-| Webhook sender | `(*webhook.Sender).Stats()`, `webhook.SenderStats` | `Delivered`, `Failed`, `Dropped`; `AbandonedRequests`: requests of a `SenderConfig.HTTPClient` given up a second after their `Timeout`; `ObservationsDropped`, `ObservationsDiscarded`; `AbandonedCallbacks` |
-| MQTT publisher | `(*mqtt.Publisher).Stats()`, `mqtt.PublisherStats` | `Published`, `Dropped`, `Discarded` (given up by `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks` |
-| MQTT subscriber | `(*mqtt.Subscriber).Stats()`, `mqtt.SubscriberStats` | `Received`, `Delivered` (handed to `Notify`), `Dropped`, `Discarded` (received and not handed to `Notify` before `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks` |
-| WebSocket subscriber | `(*websocket.Subscriber).Stats()`, `websocket.Stats` | as the MQTT subscriber, without `LateAcks` |
-| Advertiser | `(*discovery.Advertiser).Stats()`, `discovery.AdvertiserStats` | `SendFailures`, `ReceiveFailures`, `LogEntriesDropped`, `LogEntriesDiscarded`, `AbandonedLogCalls` |
+| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the calls of `Config.Webhooks` and the MQTT `Publisher` that hand a notification over after `NotificationTimeout`, the outbox's `Outbox`, `Store`, sender and `Now`); `AbandonedCallsRunning`: those of them still running; `CallsRefused`: calls not made because one of the same kind for the same owner, or 16 in all, given up on still ran, or because their bound had ended (a read of the preparation fails, a decision about a notification refuses, a write is answered 503 at once); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `NotificationsDropped`: notifications not handed over, because too many waited for the same object and subscriber, for the subscriber or in all, or because a call of the same mechanism (of the webhook sender: for the same subscriber, or 8 in all) that was given up on had not returned; `HandoffsDiscarded`: those still waiting after `Shutdown` had let them be handed over for up to 2 seconds; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the VTN's own goroutines and `OnNotification` calls; `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
+| VTN decision hooks | `(*server.Server).DecisionStats()`, `server.ServerDecisionStats` | per hook (`Validator`, `Limiter`, `Authorizer`, `Verify`): `Running`, `Abandoned`, `AbandonedTotal`, `Late` (returned after the VTN stopped waiting), `NotCalled` (refused without a call) |
+| Webhook handler | `(*webhook.Handler).DecisionStats()`, `webhook.DecisionStats` | the same, for `Authorize` |
+| JWT validator | `(*auth.JWTValidator).Stats()`, `auth.JWTStats` | `AbandonedFetches`, `AbandonedFetchesTotal`: fetches of the key set given up on; `AbandonedClockCalls`, `AbandonedClockCallsTotal`: calls of `JWTConfig.Now` given up on |
+| VEN and BL clients | `(*client.VEN).TokenStats()`, `(*client.BL).TokenStats()`, `client.TokenStats` | `AbandonedFetches`, `AbandonedFetchesTotal`: token requests given up on |
+| Webhook sender | `(*webhook.Sender).Stats()`, `webhook.SenderStats` | `Delivered`, `Failed`, `Dropped`; `AbandonedRequests`: requests of a `SenderConfig.HTTPClient` given up a second after their `Timeout`; `AbandonedRequestsRunning`: those of them still running; `RequestsNotMade`: attempts failed without a request while one of them ran for the same host, or four times `Workers` in all; `ObservationsDropped`, `ObservationsDiscarded`; `AbandonedCallbacks`, `AbandonedCallbacksTotal` |
+| MQTT publisher | `(*mqtt.Publisher).Stats()`, `mqtt.PublisherStats` | `Published`, `Dropped`, `Discarded` (given up by `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks`, `AbandonedCallbacksTotal`; `AbandonedDials`, `AbandonedDialsTotal`: connection attempts given up on |
+| MQTT subscriber | `(*mqtt.Subscriber).Stats()`, `mqtt.SubscriberStats` | `Received`, `Delivered` (handed to `Notify`), `Dropped`, `Discarded` (received and not handed to `Notify` before `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks`, `AbandonedCallbacksTotal`, `AbandonedDials`, `AbandonedDialsTotal` |
+| WebSocket subscriber | `(*websocket.Subscriber).Stats()`, `websocket.Stats` | as the MQTT subscriber, without `LateAcks` and `AbandonedDials` |
+| Advertiser | `(*discovery.Advertiser).Stats()`, `discovery.AdvertiserStats` | `SendFailures`, `ReceiveFailures`, `LogEntriesDropped`, `LogEntriesDiscarded`, `AbandonedLogCalls`, `AbandonedLogCallsTotal` |
 
 `ObservationsDropped` (and `LogEntriesDropped`) are Metrics callbacks and
 log entries that did not fit in the queue of the goroutine that makes them;
@@ -211,7 +220,8 @@ reports on; the callbacks then undercount, the other counters do not.
 Who asked for what, and what became of it, is reported as a typed value, not
 as a log line, by four callbacks. Each is off unless set, costs nothing then
 (`TestServeHTTPAllocationBudgetUnset` holds a request to the allocations of
-v0.9.1), runs on a goroutine of its own while the caller waits, and cannot
+v0.9.1, and the 9 that the bounded call of the required `Validator` adds
+since v0.14.0), runs on a goroutine of its own while the caller waits, and cannot
 change an outcome: one that does not return normally is logged as below and
 the answer stands. A decision about a notification that has not come within
 `server.Config.NotificationTimeout` refuses it: it is counted
@@ -220,9 +230,9 @@ as `ended` if it comes later.
 
 | Callback | Value | Stage | Key |
 |---|---|---|---|
-| `server.Config.OnRequestDone` | `server.RequestReport`: client ID or anonymous, remote address, operation, status, `RequestOutcome` (`answered`, `not answered`, `unauthenticated`, `validator failed`, `scope`, `limited`, `forbidden`, `hidden`, `refused`, `decision ended`), the error, the duration | answered: the status was written, or the request ended without one | `ID`, from 1, per `Server` |
-| `server.Config.OnAuthorization` | `server.AuthorizationDecision`: what the Authorizer was asked (a request, or a notification with its mechanism, subscription and callback URL or topic), `DecisionOutcome` (`allowed`, `refused`, `failed`, `ended`), the status of a refusal, the error, the duration | decided: an allowed operation can still be refused when it is stored | `ID`, that of the request; a notification has that of the request that changed the object |
-| `webhook.Handler.OnNotification` | `webhook.NotificationReport`: `NotificationOutcome` (`delivered`, `failed`, `unauthorized`, `refused`, `decision ended`, `invalid`, `verified`, `other`, `not answered`), status, object type and operation, remote address, error | answered | the request |
+| `server.Config.OnRequestDone` | `server.RequestReport`: client ID or anonymous, remote address, operation, status, `RequestOutcome` (`answered`, `not answered`, `unauthenticated`, `validator failed`, `scope`, `limited`, `forbidden`, `hidden`, `refused`, `decision ended`, `decision timed out`), the error, the duration | answered: the status was written, or the request ended without one | `ID`, from 1, per `Server` |
+| `server.Config.OnAuthorization` | `server.AuthorizationDecision`: what the Authorizer was asked (a request, or a notification with its mechanism, subscription and callback URL or topic), `DecisionOutcome` (`allowed`, `refused`, `failed`, `ended`, `timed out`), the status of a refusal, the error, the duration | decided: an allowed operation can still be refused when it is stored | `ID`, that of the request; a notification has that of the request that changed the object |
+| `webhook.Handler.OnNotification` | `webhook.NotificationReport`: `NotificationOutcome` (`delivered`, `failed`, `unauthorized`, `refused`, `decision ended`, `invalid`, `verified`, `other`, `not answered`, `decision timed out`), status, object type and operation, remote address, error | answered | the request |
 | `auth.IssuerConfig.OnToken` | `auth.TokenReport`: `TokenOutcome` (`issued`, `invalid client`, `invalid scope`, `invalid request`, `unsupported grant`), status, the client ID claimed (at most 256 bytes) and whether it authenticated, the scopes issued, remote address | answered | the request |
 
 No value holds a token, a secret, a body or the query of a callback URL. An

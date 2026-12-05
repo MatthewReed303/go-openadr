@@ -178,7 +178,11 @@ type JWTConfig struct {
 	// and fetched again when a token names a key that is not known.
 	JWKSURL string
 	// HTTPClient fetches the key set; a client with a 10 second timeout
-	// when nil.
+	// when nil. A fetch is given up when it has not returned within the
+	// client's Timeout (10 seconds when it has none, at most a minute),
+	// whether or not its transport ends the request then: the validations
+	// that wait for it go on with the keys known, and no other fetch is
+	// made until it has returned (see JWTValidator.Stats).
 	HTTPClient *http.Client
 
 	// Issuer, when set, is the iss a token must have.
@@ -221,6 +225,25 @@ type JWTKey struct {
 
 JWTKey is a key to verify token signatures with.
 
+### type JWTStats
+
+```go
+type JWTStats struct {
+	// AbandonedFetches is 1 while a fetch of the key set that had not
+	// returned within its bound (see JWTConfig.HTTPClient) has not
+	// returned, 0 otherwise: no other fetch is made until it has.
+	// AbandonedFetchesTotal counts every fetch given up on.
+	AbandonedFetches, AbandonedFetchesTotal uint64
+	// AbandonedClockCalls is 1 while a call of JWTConfig.Now made when a
+	// fetch ended, that had not returned within a second, has not
+	// returned, 0 otherwise: time.Now stands in for it meanwhile.
+	// AbandonedClockCallsTotal counts every such call given up on.
+	AbandonedClockCalls, AbandonedClockCallsTotal uint64
+}
+```
+
+JWTStats counts the calls of the application's code a JWTValidator gave up waiting for, when it fetches the key set.
+
 ### type JWTValidator
 
 ```go
@@ -231,6 +254,12 @@ type JWTValidator struct {
 	// fetchErr is why the last fetch failed, while no key set was had.
 
 	// fetching is closed when the fetch in flight ends; nil when none is.
+
+	// stuck is set while a fetch that was given up on has not returned:
+	// no other fetch is made meanwhile.
+
+	// clockStuck is set while a call of JWTConfig.Now made after a fetch,
+	// that was given up on, has not returned.
 
 }
 ```
@@ -248,6 +277,14 @@ func NewJWTValidator(cfg JWTConfig) (*JWTValidator, error)
 ```
 
 NewJWTValidator returns a validator for cfg. It does not fetch the key set: that happens with the first token that needs it.
+
+#### func (JWTValidator) Stats
+
+```go
+func (v *JWTValidator) Stats() JWTStats
+```
+
+Stats returns what the validator gave up waiting for.
 
 #### func (JWTValidator) Validate
 
@@ -320,7 +357,7 @@ type Validator interface {
 
 Validator resolves a bearer token to the identity it was issued to. Implementations must be safe for concurrent use.
 
-A VTN's Validator is a delegated decision point: the VTN hands it the authentication of every request that carries a token, and trusts the client ID and scopes it returns completely. An implementation must check that the token is genuine (signature or lookup), unexpired, and meant for this VTN (audience), and return the client ID and scopes the identity provider granted. It is called on the goroutine of the request, with the request's context, before anything else of the request is done. An error refuses: ErrInvalidToken with 401, any other error with 500 (503 when it is the context's). One that panics refuses with 500 and is logged; one that calls runtime.Goexit ends the request's goroutine, and net/http closes the connection without an answer. One that returns an identity after the request's context ended refuses with 503: the client is gone, and nothing is done on its behalf.
+A VTN's Validator is a delegated decision point: the VTN hands it the authentication of every request that carries a token, and trusts the client ID and scopes it returns completely. An implementation must check that the token is genuine (signature or lookup), unexpired, and meant for this VTN (audience), and return the client ID and scopes the identity provider granted. It is called on a goroutine of its own while the request waits for it, with the request's context and a deadline of the VTN's DecisionTimeout (server.Config), before anything else of the request is done. An error refuses: ErrInvalidToken with 401, any other error with 500 (503 when it is the context's). One that panics or calls runtime.Goexit refuses with 500 and is logged. One that has not returned within DecisionTimeout refuses with 503 (server.ErrDecisionTimedOut). One that returns an identity after the request's context ended refuses with 503: the client is gone, and nothing is done on its behalf.
 
 ### type ValidatorFunc
 

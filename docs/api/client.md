@@ -12,6 +12,14 @@ A client is safe for concurrent use. Its methods take a context that bounds the 
 
 Failures reported by the VTN are returned as \*openadr.Error and match the sentinels of package openadr, such as openadr.ErrNotFound, with errors.Is. An object that does not satisfy the schema is rejected before any request is sent, with an \*openadr.ValidationError.
 
+## Variables
+
+```go
+var ErrTokenFetchRunning = errors.New("client: no token request made: an earlier one that did not return within 30 seconds still runs")
+```
+
+ErrTokenFetchRunning is the error of a call that needs a new token while a token request that was given up on has not returned (see TokenStats).
+
 ## Functions
 
 ### func Each
@@ -298,6 +306,14 @@ func (c *BL) Subscriptions(ctx context.Context, q SubscriptionQuery) ([]openadr.
 ```
 
 Subscriptions searches the subscriptions of all clients.
+
+#### func (BL) TokenStats
+
+```go
+func (c *BL) TokenStats() TokenStats
+```
+
+TokenStats returns the counts of the token requests of the client's Credentials; zero without Credentials.
 
 #### func (BL) UpdateEvent
 
@@ -731,6 +747,20 @@ TokenSource supplies the bearer token for a request. Implementations must be saf
 
 A TokenSource that also has a method Invalidate(token string) is told when the VTN rejects a token with 401; the request is then retried once with the next token it returns.
 
+### type TokenStats
+
+```go
+type TokenStats struct {
+	// AbandonedFetches is 1 while such a request has not returned, 0
+	// otherwise: no other token request is made until it has, and a call
+	// that needs a new token fails at once (ErrTokenFetchRunning).
+	// AbandonedFetchesTotal counts every request given up on.
+	AbandonedFetches, AbandonedFetchesTotal uint64
+}
+```
+
+TokenStats counts the token requests of a client with Credentials given up on because they had not returned 30 seconds after they began (an HTTPClient whose transport does not end with the request's context).
+
 ### type TopicSet
 
 ```go
@@ -1060,6 +1090,14 @@ func (c *VEN) Subscriptions(ctx context.Context, q SubscriptionQuery) ([]openadr
 ```
 
 Subscriptions searches the subscriptions this client made.
+
+#### func (VEN) TokenStats
+
+```go
+func (c *VEN) TokenStats() TokenStats
+```
+
+TokenStats returns the counts of the token requests of the client's Credentials; zero without Credentials.
 
 #### func (VEN) UpdateReport
 

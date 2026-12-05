@@ -41,6 +41,18 @@ const (
 
 Reasons a WebSocket ends, as SocketMetrics names them.
 
+```go
+const DefaultDecisionTimeout = 10 * time.Second
+```
+
+DefaultDecisionTimeout is the bound of the decision hooks of a request when Config.DecisionTimeout is zero.
+
+```go
+const MaxDecisionTimeout = time.Minute
+```
+
+MaxDecisionTimeout is the largest Config.DecisionTimeout.
+
 ## Variables
 
 ```go
@@ -48,6 +60,12 @@ var ErrDecisionEnded = fmt.Errorf("%w: server: the decision returned after the r
 ```
 
 ErrDecisionEnded is the refusal of an operation whose Authorizer allowed it after Close was called or after the request's context ended, or whose Validator accepted its token after that context ended. It matches openadr.ErrUnavailable: the VTN answers 503.
+
+```go
+var ErrDecisionTimedOut error = &unavailable{detail: "a decision of the VTN was not had in time"}
+```
+
+ErrDecisionTimedOut is the refusal of a request whose decision hook (Config.Validator, Config.Limiter, Config.Authorizer, the Verify of Config.Webhooks) did not return within Config.DecisionTimeout, or was not called because as many of its calls as it may have run already, in all or for the same source. It matches openadr.ErrUnavailable: the VTN answers 503, and the client may try again. Nothing is done on behalf of such a request: a decision not had never authorizes.
 
 ## Types
 
@@ -68,8 +86,7 @@ type AuthorizationDecision struct {
 	ObjectID     string
 	Notification *NotificationDecision
 	// Outcome is the decision, and Status the HTTP status the VTN answers
-	// a refusal with: 0 when allowed, for a notification, and for a
-	// decision that called runtime.Goexit, which is not answered.
+	// a refusal with: 0 when allowed, and for a notification.
 	Outcome DecisionOutcome
 	Status  int
 	// Err is the error of a refusal: the Authorizer's, ErrDecisionEnded,
@@ -145,11 +162,11 @@ It is supplemental: the VTN asks it after its own checks, which it answers witho
 
 The error selects the answer, a Problem as the specification has it: openadr.ErrBadRequest, openadr.ErrInvalid or an \*openadr.ValidationError 400 (the field and reason of a ValidationError are the detail), openadr.ErrUnauthorized 401, openadr.ErrNotFound 404 (to hide that the object exists), openadr.ErrConflict 409, openadr.ErrTooManyRequests 429, openadr.ErrServer 500, openadr.ErrUnavailable 503, and any other error 403. Its text is not sent to the client.
 
-It is asked once for each operation, on the goroutine net/http serves the request on, with the request's context: no deadline but what the http.Server sets, cancelled when the client goes away. While it runs the request holds its goroutine and its connection, and no lock of the VTN. It is also asked before each notification the VTN would send to a subscription by webhook or WebSocket, and before each message to the MQTT topics of one VEN (AuthorizationRequest.Notification), on the goroutine of the request that changed the object, with that request's context without its cancellation: a refusal drops that notification and keeps the subscription. A notification the Outbox records is not asked about again when it is sent again.
+It is asked once for each operation, on a goroutine of its own while the request waits for it, with the request's context and a deadline of Config.DecisionTimeout: one that has not returned by then, or that is not asked because as many of its calls run as the VTN lets run (512, and 64 for the client's network address), refuses with ErrDecisionTimedOut (503), and is counted (Server.DecisionStats). Its answer, when it comes, is discarded. While it runs the request holds its goroutine and its connection, and no lock of the VTN. It is also asked before each notification the VTN would send to a subscription by webhook or WebSocket, and before each message to the MQTT topics of one VEN (AuthorizationRequest.Notification), on the goroutine of the request that changed the object, with that request's context without its cancellation: a refusal drops that notification and keeps the subscription. A notification the Outbox records is not asked about again when it is sent again.
 
 A decision is for one operation, or one notification; the VTN keeps no grant. To end what a client may do, refuse its requests here and revoke its token; a WebSocket stays open until the client or Close ends it (its notifications are still asked about), and a subscription until it is deleted.
 
-A decision that panics refuses with 500; one that calls runtime.Goexit ends the request's goroutine, and net/http closes the connection without an answer. A decision that returns nil after Close was called, or after the context it was given ended, refuses with ErrDecisionEnded (503): the VTN cannot take a decision back earlier, since it cannot stop the function. One that calls Close itself and allows has refused the same way. Each decision, whatever its outcome, is reported to Config.OnAuthorization.
+A decision about a request that panics or calls runtime.Goexit refuses with 500; a decision about a notification that does refuses that notification. A decision that returns nil after Close was called, or after the context it was given ended, refuses with ErrDecisionEnded (503): the VTN cannot take a decision back earlier, since it cannot stop the function. One that calls Close itself and allows has refused the same way. Each decision, whatever its outcome, is reported to Config.OnAuthorization.
 
 ### type Config
 
@@ -158,7 +175,8 @@ type Config struct {
 	// Store holds the VTN's objects. Required.
 	Store storage.Store
 	// Validator resolves bearer tokens. Required, except for a VTN that
-	// only serves clients that do not authenticate (AllowAnonymous).
+	// only serves clients that do not authenticate (AllowAnonymous). It is
+	// called on a goroutine of its own, within DecisionTimeout.
 	Validator auth.Validator
 	// TokenURL is the OAuth2 token endpoint that GET /auth/server announces
 	// to clients. Required with a Validator, and an absolute http or https
@@ -230,7 +248,8 @@ type Config struct {
 	// Limiter decides, for every request of a client it has identified,
 	// whether the VTN takes it now; see Limiter and NewRateLimiter. A
 	// request it refuses is answered 429 with a Retry-After header, which
-	// the clients of this module honour. Nil takes every request.
+	// the clients of this module honour. Nil takes every request. It is
+	// called on a goroutine of its own, within DecisionTimeout.
 	Limiter Limiter
 	// NotifyReads makes the VTN notify the subscribers that asked for the
 	// operation READ whenever an object is read, by ID or in a search.
@@ -293,6 +312,15 @@ type Config struct {
 	// mechanism are dropped and counted. 10 seconds when zero or less. See
 	// ServerStats.
 	NotificationTimeout time.Duration
+	// DecisionTimeout bounds each call of a decision hook on the path of a
+	// request: the Validator, the Limiter, the Authorizer (deciding about
+	// a request) and the Verify of Webhooks (all the callback URLs of one
+	// subscription together), whatever the request's context. A decision
+	// not had within it is refused: the request is answered 503 with
+	// ErrDecisionTimedOut, and the call is abandoned and counted (see
+	// DecisionStats). DefaultDecisionTimeout when zero or less; more than
+	// MaxDecisionTimeout is a configuration error.
+	DecisionTimeout time.Duration
 }
 ```
 
@@ -332,8 +360,13 @@ const (
 	// DecisionFailed: it panicked or called runtime.Goexit.
 	DecisionFailed
 	// DecisionEnded: it returned nil after Close was called or the
-	// context of the decision ended; refused with ErrDecisionEnded.
+	// context of the decision ended, or that context ended while it ran;
+	// refused with ErrDecisionEnded.
 	DecisionEnded
+	// DecisionTimedOut: a decision about a request that did not return
+	// within Config.DecisionTimeout, or was not asked (see Authorizer);
+	// refused with ErrDecisionTimedOut.
+	DecisionTimedOut
 )
 ```
 
@@ -342,6 +375,30 @@ const (
 ```go
 func (o DecisionOutcome) String() string
 ```
+
+### type DecisionStats
+
+```go
+type DecisionStats struct {
+	// Running is the number of calls of the hook that have not returned,
+	// those the VTN stopped waiting for included; Abandoned those of them
+	// the VTN stopped waiting for.
+	Running, Abandoned int
+	// AbandonedTotal counts the calls the VTN stopped waiting for, at
+	// Config.DecisionTimeout or when the request's context ended, whether
+	// or not they have returned since. It never decreases.
+	AbandonedTotal uint64
+	// Late counts the calls that returned after the VTN had stopped
+	// waiting for them: their decision was discarded.
+	Late uint64
+	// NotCalled counts the requests refused without calling the hook,
+	// because 512 of its calls ran, or 64 for the same source, or the
+	// request had ended.
+	NotCalled uint64
+}
+```
+
+DecisionStats counts the calls of one decision hook of requests (see Config.DecisionTimeout).
 
 ### type Limiter
 
@@ -358,7 +415,7 @@ type Limiter interface {
 
 Limiter decides whether a VTN takes a request now. It is asked once for every request of a client the VTN has identified and found entitled to the operation: a request without a valid token, or without the scope, is refused before, and costs a Limiter nothing.
 
-Implementations must be safe for concurrent use, and must not block: a request that has to wait is refused, with the time to wait. Allow runs on the goroutine of the request. One that panics refuses the request with 500, and is logged; one that calls runtime.Goexit ends the request's goroutine, and net/http closes the connection without an answer.
+Implementations must be safe for concurrent use, and must not block: a request that has to wait is refused, with the time to wait. Allow runs on a goroutine of its own while the request waits for it, at most Config.DecisionTimeout: one that has not returned by then, or that is not called because as many of its calls run as the VTN lets run, refuses the request with 503 (ErrDecisionTimedOut), and is counted (Server.DecisionStats). One that panics or calls runtime.Goexit refuses the request with 500, and is logged.
 
 ### type Limits
 
@@ -559,13 +616,13 @@ const (
 	// or one the Validator refused (auth.ErrInvalidToken).
 	OutcomeUnauthenticated
 	// OutcomeValidatorFailed: the Validator failed otherwise, returned an
-	// identity without a client ID, or did not return normally: 500, or
-	// no answer for one that called runtime.Goexit.
+	// identity without a client ID, or did not return normally (it
+	// panicked or called runtime.Goexit): 500.
 	OutcomeValidatorFailed
 	// OutcomeScope: 403, the token lacks the scope of the operation.
 	OutcomeScope
 	// OutcomeLimited: 429, the Limiter refused the request; 500 for a
-	// Limiter that panicked.
+	// Limiter that panicked or called runtime.Goexit.
 	OutcomeLimited
 	// OutcomeForbidden: 403 by the access rules of the VTN, such as a
 	// BL_VEN_REQUEST of a VEN.
@@ -577,8 +634,14 @@ const (
 	// OutcomeRefused: the Authorizer refused, or failed.
 	OutcomeRefused
 	// OutcomeDecisionEnded: 503, the Authorizer or the Validator allowed
-	// after the request's context ended, or the Authorizer after Close.
+	// after the request's context ended, or the Authorizer after Close; or
+	// the request's context ended while a decision hook ran.
 	OutcomeDecisionEnded
+	// OutcomeDecisionTimedOut: 503, a decision hook (the Validator, the
+	// Limiter, the Authorizer, the verification of a callback URL) did not
+	// return within Config.DecisionTimeout or was not called
+	// (ErrDecisionTimedOut).
+	OutcomeDecisionTimedOut
 )
 ```
 
@@ -657,6 +720,14 @@ type Server struct {
 	// The gates of the application's code the VTN gives up on (see gate):
 	// the senders of webhooks by owner, the rest for all at once.
 
+	// readGate and nowGate bound the store reads of the preparation of
+	// notifications and the calls of Config.Now; decisionGate the
+	// Authorizer's decisions about notifications, by subscriber;
+	// commitGate the store calls of writes, by object.
+
+	// decisionTimeout is Config.DecisionTimeout, and the hooks the
+	// decision hooks of requests (see decide.Hook).
+
 }
 ```
 
@@ -677,6 +748,14 @@ func (s *Server) Close() error
 ```
 
 Close is Shutdown for at most 5 seconds.
+
+#### func (Server) DecisionStats
+
+```go
+func (s *Server) DecisionStats() ServerDecisionStats
+```
+
+DecisionStats returns the counts of the calls of the decision hooks of requests since New.
 
 #### func (Server) MetricsExtensions
 
@@ -702,7 +781,7 @@ func (s *Server) Shutdown(ctx context.Context) error
 
 Shutdown ends what the Server has running of its own: the WebSockets of its clients, which the HTTP server that serves it does not close when it shuts down, because those connections are no longer its own; the hand-offs of notifications, which it first lets the VTN make, and the outbox take up, for up to 2 seconds (and until ctx ends), with the mechanisms and the outbox still running, and of which those still waiting then are discarded and counted (ServerStats.HandoffsDiscarded); the sending again of recorded notifications (Config.Outbox); and the log entries and metrics of its own goroutines. New WebSockets are refused after, and an Authorizer decision that allows refuses. The store calls of the VTN's own goroutines are given a context that ends now.
 
-Shutdown waits for all of that to end, or for ctx to end: then it stops waiting, counts what it left running (ServerStats.ShutdownAbandoned), and returns ctx's error. It may be called more than once and from several goroutines at the same time, from a callback too.
+Shutdown waits for all of that to end, or for ctx to end, and at most 30 seconds whatever ctx: then it stops waiting, counts what it left running (ServerStats.ShutdownAbandoned), and returns ctx's error, or one that matches context.DeadlineExceeded when its own bound ended the wait. It may be called more than once and from several goroutines at the same time, from a callback too.
 
 #### func (Server) Stats
 
@@ -711,6 +790,16 @@ func (s *Server) Stats() ServerStats
 ```
 
 Stats returns what the VTN gave up waiting for, and what it refused; see ServerStats.
+
+### type ServerDecisionStats
+
+```go
+type ServerDecisionStats struct {
+	Validator, Limiter, Authorizer, Verify DecisionStats
+}
+```
+
+ServerDecisionStats counts the calls of the decision hooks of requests.
 
 ### type ServerStats
 
@@ -723,7 +812,19 @@ type ServerStats struct {
 	// Store and Now as the outbox calls them. Each keeps running on a
 	// goroutine of its own until it returns; what it returns then is
 	// discarded, except for the store calls of a write (UncertainWrites).
-	AbandonedCalls uint64
+	// AbandonedCallsRunning is how many of them have not returned yet:
+	// while one runs, no other call of the same kind is made for the same
+	// owner (the same subscriber, for the Authorizer's decisions about
+	// notifications; the same object, for the store calls of a write; any
+	// other read of the preparation, or Config.Now), nor any of that kind
+	// while 16 run.
+	AbandonedCalls, AbandonedCallsRunning uint64
+	// CallsRefused counts the calls of the application's code that were
+	// not made because of the calls given up on that still ran, or because
+	// the bound they were to be made within had ended: a read of the
+	// preparation of notifications fails, a decision about a notification
+	// refuses (NotificationsUndecided), a write is answered 503 at once.
+	CallsRefused uint64
 	// UncertainWrites counts writes answered 503 because their store
 	// calls had not returned within StoreTimeout. Such a write may still
 	// take effect: it keeps its reservations until its store calls return,
@@ -755,7 +856,7 @@ type ServerStats struct {
 	ObservationsDropped   uint64
 	ObservationsDiscarded uint64
 	// ShutdownAbandoned counts what a Shutdown (or Close) stopped waiting
-	// for when its context ended: the goroutine of the outbox, the
+	// for when its context or its own bound ended: the goroutine of the outbox, the
 	// hand-offs being made, each WebSocket still being served, and a log
 	// entry being written.
 	ShutdownAbandoned uint64
@@ -806,11 +907,14 @@ type WebhookSender interface {
 	// decision point, which must refuse a URL the VTN must not send to
 	// (webhook.Sender refuses what is not https or not public). Its error
 	// is shown to the client that named the URL. It is called on a
-	// goroutine of the VTN, with the request's context; one that does not
-	// return normally (a panic, runtime.Goexit) is logged (see
-	// Config.Logger) and the URL is refused as one that "could not be
-	// verified". A subscription whose client went away before every URL
-	// was verified is not stored.
+	// goroutine of its own, with the request's context and a deadline of
+	// Config.DecisionTimeout for all the URLs of a subscription together;
+	// one that does not return normally (a panic, runtime.Goexit) is logged
+	// (see Config.Logger) and the URL is refused as one that "could not be
+	// verified". One that has not returned by then, or is not called
+	// because as many calls of Verify run as the VTN lets run, refuses the
+	// subscription with ErrDecisionTimedOut (503). A subscription whose
+	// client went away before every URL was verified is not stored.
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
 	// bearerToken is empty when the subscription has none. It is called on

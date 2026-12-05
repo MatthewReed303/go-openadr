@@ -42,6 +42,10 @@ import (
 // than once: delivery is at least once. Notifications tell that something
 // changed; a client that must not miss anything still polls from time to
 // time.
+//
+// A Handler keeps the admission and the counts of Authorize (see
+// DecisionStats) from its first request on: it must not be copied after
+// that.
 type Handler struct {
 	// BearerToken is the token given in the subscription
 	// (ObjectOperation.BearerToken). Requests without it are refused. When

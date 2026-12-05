@@ -8,6 +8,20 @@ import "github.com/otfabric/go-openadr/notification/webhook"
 
 Package webhook is the webhook binding of OpenADR 3 notifications, for both sides: Sender delivers a VTN's notifications to the callback URLs of its subscriptions, and Handler receives them in a client.
 
+## Constants
+
+```go
+const DefaultDecisionTimeout = 10 * time.Second
+```
+
+DefaultDecisionTimeout is the bound of Handler.Authorize when Handler.DecisionTimeout is zero.
+
+```go
+const MaxDecisionTimeout = time.Minute
+```
+
+MaxDecisionTimeout is the largest bound of Handler.Authorize: a larger Handler.DecisionTimeout is taken as it.
+
 ## Variables
 
 ```go
@@ -16,7 +30,37 @@ var ErrDecisionEnded = fmt.Errorf("%w: webhook: the decision returned after the 
 
 ErrDecisionEnded is the refusal of a notification whose Authorize allowed it after the request's context ended: the Handler answers 503.
 
+```go
+var ErrDecisionTimedOut = fmt.Errorf("%w: webhook: Authorize did not return in time", openadr.ErrUnavailable)
+```
+
+ErrDecisionTimedOut is the refusal of a notification whose Handler.Authorize did not return within Handler.DecisionTimeout, or was not called because as many of its calls ran as the Handler lets run. It matches openadr.ErrUnavailable: the Handler answers 503, and the VTN sends the notification again. Notify is not called.
+
 ## Types
+
+### type DecisionStats
+
+```go
+type DecisionStats struct {
+	// Running is the number of calls that have not returned, those the
+	// Handler stopped waiting for included; Abandoned those of them the
+	// Handler stopped waiting for.
+	Running, Abandoned int
+	// AbandonedTotal counts the calls the Handler stopped waiting for, at
+	// DecisionTimeout or when the request's context ended, whether or not
+	// they have returned since. It never decreases.
+	AbandonedTotal uint64
+	// Late counts the calls that returned after the Handler had stopped
+	// waiting for them: their decision was discarded.
+	Late uint64
+	// NotCalled counts the notifications refused without calling
+	// Authorize, because 256 of its calls ran, or 32 for the same source,
+	// or the request had ended.
+	NotCalled uint64
+}
+```
+
+DecisionStats counts the calls of Handler.Authorize.
 
 ### type Handler
 
@@ -48,20 +92,32 @@ type Handler struct {
 	// and an error to refuse: the VTN is answered 403, which tells it not
 	// to send the notification again, or 503 for an error that matches
 	// openadr.ErrUnavailable, after which it does. Its text is not sent.
-	// It runs on the goroutine net/http serves the request on, with the
-	// request's context, and holds that goroutine and its connection. One
-	// that panics refuses with 500, and is logged as Notify is; one that
-	// calls runtime.Goexit ends the goroutine, and net/http closes the
-	// connection without an answer (the VTN sends it again). One that
-	// returns nil after the request's context ended refuses with 503
-	// (ErrDecisionEnded). It decides one notification, and keeps nothing.
+	// It runs on a goroutine of its own while the request waits for it,
+	// with the request's context and a deadline of DecisionTimeout: one
+	// that has not returned by then, or that is not called because 256 of
+	// its calls run, or 32 for the sender's network address, refuses with
+	// 503 (ErrDecisionTimedOut; the VTN sends it again), and is counted
+	// (DecisionStats); its answer, when it comes, is discarded. A call keeps
+	// its place until it returns. One that panics or calls runtime.Goexit
+	// refuses with 500, and is logged as Notify is. One that returns nil
+	// after the request's context ended, or that has not returned by then,
+	// refuses with 503 (ErrDecisionEnded). It decides one notification,
+	// and keeps nothing.
 	Authorize func(ctx context.Context, req *NotificationRequest) error
+	// DecisionTimeout bounds each call of Authorize, whatever the
+	// request's context: DefaultDecisionTimeout when zero or less, and at
+	// most MaxDecisionTimeout.
+	DecisionTimeout time.Duration
 	// OnNotification receives what became of every request the Handler
 	// answered or did not; see NotificationReport. It runs on a goroutine
 	// of its own while the request's waits for it, after the answer was
 	// written, and must return at once. One that does not return normally
 	// is logged and changes nothing.
 	OnNotification func(NotificationReport)
+
+	// hook is the admission and the counts of Authorize, made when first
+	// needed.
+
 }
 ```
 
@@ -70,6 +126,16 @@ Handler receives the notifications of a VTN: it is what a subscription's callbac
 It answers the VTN's verification request (GET with an echo parameter), and for every notification (POST) checks the bearer token, decodes the body and calls Notify. The VTN is told 200 when Notify returns nil, and 500 otherwise, on which it sends the notification again later. A Notify that does not return normally is answered 500 too, and logged with its stack: through Logger when there is one, and otherwise where the http.Server that serves the Handler writes errors, its ErrorLog or the standard logger.
 
 Notify may be called concurrently, and with the same notification more than once: delivery is at least once. Notifications tell that something changed; a client that must not miss anything still polls from time to time.
+
+A Handler keeps the admission and the counts of Authorize (see DecisionStats) from its first request on: it must not be copied after that.
+
+#### func (Handler) DecisionStats
+
+```go
+func (h *Handler) DecisionStats() DecisionStats
+```
+
+DecisionStats returns the counts of the calls of Authorize.
 
 #### func (Handler) ServeHTTP
 
@@ -120,10 +186,11 @@ const (
 	// wrong.
 	NotificationUnauthorized
 	// NotificationRefused: Authorize refused (403, or 503 for
-	// openadr.ErrUnavailable), or failed (500).
+	// openadr.ErrUnavailable), or failed: it panicked or called
+	// runtime.Goexit (500).
 	NotificationRefused
 	// NotificationDecisionEnded: Authorize allowed after the request's
-	// context ended: 503.
+	// context ended, or that context ended while it ran: 503.
 	NotificationDecisionEnded
 	// NotificationInvalid: 400 or 413, the body is not a notification or
 	// too long.
@@ -134,9 +201,12 @@ const (
 	// NotificationOther: any other request, refused: 400 for a GET
 	// without an echo, 405 for another method.
 	NotificationOther
-	// NotificationNotAnswered: Notify or Authorize ended the goroutine
+	// NotificationNotAnswered: Notify ended the goroutine
 	// (runtime.Goexit); net/http closes the connection. Status is 0.
 	NotificationNotAnswered
+	// NotificationDecisionTimedOut: Authorize did not return within
+	// DecisionTimeout, or was not called: 503 (ErrDecisionTimedOut).
+	NotificationDecisionTimedOut
 )
 ```
 
@@ -247,10 +317,13 @@ type Sender struct {
 	// running counts the goroutines of work; idle is closed when the last
 	// has ended (after Close).
 
-	// workers are the goroutines of work, which Close waits for.
-
 	// stopped is cancelled when the workers have stopped after Close, or
 	// Close ran out of time, and ends the requests on their way.
+
+	// stuck counts, by webhook host, the requests of an HTTPClient of the
+	// application that were abandoned and have not returned; stuckTotal
+	// all of them. While a host has one, no request is made to it; while
+	// stuckMost run, none is made to a host that has none.
 
 }
 ```
@@ -281,7 +354,9 @@ func (s *Sender) Close(ctx context.Context) error
 
 Close stops accepting notifications and waits until those that are queued have been delivered or given up on, and their done functions, Metrics callbacks and log entries have been made, or until ctx ends, whichever is first. When ctx ends first, the requests on their way are cancelled, what is still queued is given up on without being sent, the done functions of what is given up are still called (on the Sender's done goroutine, possibly after Close returned), callbacks of the Metrics and log entries still waiting are discarded and counted, a callback that is running is abandoned and counted (SenderStats.AbandonedCallbacks), and Close returns ctx.Err(). The workers never run the application's code other than a SenderConfig.HTTPClient, whose request is abandoned a second after its Timeout or at once when Close runs out of time, so Close does not wait for the application to give its workers back. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
 
-Close may also be called from the Metrics callbacks, the done function of SendConfirmed and the Logger's handler. There, on the goroutine whose calls it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Sender goes on until what is queued has been delivered or given up on, or until ctx ends, as it does for a Close on another goroutine. A done function called before SendConfirmed returns (the notification was not queued) runs on the goroutine that called SendConfirmed: a Close there waits.
+Close waits at most 30 seconds, whatever ctx: when that bound ends the wait, Close does what it does when ctx ends, and returns an error that matches context.DeadlineExceeded.
+
+Close may also be called from the Metrics callbacks, the done function of SendConfirmed and the Logger's handler. There, on the goroutine whose calls it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Sender goes on until what is queued has been delivered or given up on, or until ctx or the bound of 30 seconds ends, as it does for a Close on another goroutine. Close tells that it runs in such a callback by the frame through which the module calls the application's code, while a callback of the Sender runs: one called at that time from a callback of another component of the module does not wait either. One called on a goroutine that such a callback started and waits for is not told apart, and waits within its bound. A done function called before SendConfirmed returns (the notification was not queued) runs on the goroutine that called SendConfirmed: a Close there waits.
 
 #### func (Sender) Send
 
@@ -382,14 +457,25 @@ type SenderStats struct {
 	// AbandonedRequests counts requests of a SenderConfig.HTTPClient that
 	// had not returned a second after their Timeout: the attempt failed,
 	// and the request's goroutine was left to end by itself.
-	AbandonedRequests uint64
+	// AbandonedRequestsRunning is how many of them have not returned yet:
+	// at most one per webhook host, and at most four times Workers in all.
+	AbandonedRequests, AbandonedRequestsRunning uint64
+	// RequestsNotMade counts attempts that failed without a request,
+	// because a request of the SenderConfig.HTTPClient to the same webhook
+	// host, or four times Workers of them in all, had been abandoned and
+	// had not returned yet. Such an attempt fails as one the webhook did
+	// not answer: the notification is attempted again, as far as Attempts
+	// lets it.
+	RequestsNotMade uint64
 	// ObservationsDropped counts callbacks of the Metrics and log entries
 	// not made because ObservationQueue were waiting; ObservationsDiscarded
 	// those still waiting when Close ran out of time.
 	ObservationsDropped, ObservationsDiscarded uint64
 	// AbandonedCallbacks is the number of callbacks (Metrics, Logger's
-	// handler, done functions) still running that Close did not wait for.
-	AbandonedCallbacks uint64
+	// handler, done functions) still running that Close did not wait for,
+	// and AbandonedCallbacksTotal counts every callback Close stopped
+	// waiting for, whether or not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 }
 ```
 

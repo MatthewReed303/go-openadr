@@ -227,7 +227,7 @@ With `Credentials`, the client performs the OAuth2 client-credentials grant:
 
 - The token endpoint is `Credentials.TokenURL`, or, when that is empty, what the VTN names with `GET /auth/server`; with OpenADR 3.0.1, which has no such operation, `auth/token` under `BaseURL`. A relative name is resolved against `BaseURL`. For an `https` VTN an `http` token endpoint is refused.
 - The client ID and secret are sent in the form body, as the OpenADR schema defines the request.
-- A token is reused until 10 seconds before it expires; one without a stated lifetime until the VTN rejects it. One token request runs at a time, on a goroutine of its own, and the calls that need a token meanwhile wait for it instead of each making their own: each only until its own context ends, when it returns its context's error. The request is not cancelled with the call that started it; it runs for at most 30 seconds (less when the `http.Client` has a shorter `Timeout`), and a token it gets after its callers gave up is kept for the next call. Its failure is returned to every call that waited for it, and the next call asks again. A transport that panics or calls `runtime.Goexit` fails the request.
+- A token is reused until 10 seconds before it expires; one without a stated lifetime until the VTN rejects it. One token request runs at a time, on a goroutine of its own, and the calls that need a token meanwhile wait for it instead of each making their own: each only until its own context ends, when it returns its context's error. The request is not cancelled with the call that started it; it is waited for at most 30 seconds (less when the `http.Client` has a shorter `Timeout`), whatever the callers' contexts, and a token it gets after its callers gave up is kept for the next call. Its failure is returned to every call that waited for it, and the next call asks again. A request whose transport has not returned by then is given up: the calls waiting for it fail with an error that matches `context.DeadlineExceeded`, and until it returns no other token request is made, and a call that needs a new token fails at once with `ErrTokenFetchRunning` (`TokenStats` of the `VEN` or `BL`). A transport that panics or calls `runtime.Goexit` fails the request.
 - A 401 from the VTN discards the token and the request is sent once more with a fresh one.
 
 ### Retries, metrics and logging
@@ -299,20 +299,27 @@ type Config struct {
 	WriteWait           time.Duration // a write's wait for another write of the same object; 5 s
 	StoreTimeout        time.Duration // the store calls of a write; 10 s
 	NotificationTimeout time.Duration // the preparation of an operation's notifications; 10 s
+	DecisionTimeout     time.Duration // each decision hook of a request; 10 s, at most MaxDecisionTimeout (1 min)
 }
 
-func (*Server) Shutdown(ctx) error
+func (*Server) Shutdown(ctx) error               // at most 30 s, whatever ctx
 func (*Server) Close() error                     // Shutdown for at most 5 s
 func (*Server) Stats() ServerStats
+func (*Server) DecisionStats() ServerDecisionStats // Validator, Limiter, Authorizer, Verify
 func (*Server) MetricsExtensions() MetricsExtensions
 
 type ServerStats struct {
-	AbandonedCalls, UncertainWrites, ReservationTimeouts, ReservationsRefused uint64
+	AbandonedCalls, AbandonedCallsRunning, CallsRefused, UncertainWrites, ReservationTimeouts, ReservationsRefused uint64
 	NotificationsUndecided, ObservationsDropped, ObservationsDiscarded, ShutdownAbandoned uint64
+}
+type DecisionStats struct {
+	Running, Abandoned int                    // calls not returned; of them, those given up on
+	AbandonedTotal, Late, NotCalled uint64    // given up on ever; returned after; not made
 }
 
 type Authorizer func(ctx context.Context, req *AuthorizationRequest) error
-var ErrDecisionEnded error // matches openadr.ErrUnavailable
+var ErrDecisionEnded error    // matches openadr.ErrUnavailable
+var ErrDecisionTimedOut error // matches openadr.ErrUnavailable
 
 type Limiter interface {
 	Allow(clientID, op string) (ok bool, retryAfter time.Duration)
@@ -331,8 +338,10 @@ to it, for up to 2 seconds, discards and counts what is left, then ends
 the WebSockets and the outbox. It is to be called when the VTN
 stops, before the `http.Server` is shut down, which no longer knows of
 those connections. It waits for them, and for the log entries of the
-outbox, until its context ends; then it counts what it left running
-(`ServerStats.ShutdownAbandoned`) and returns the context's error. `Close`
+outbox, until its context ends, and for at most 30 seconds whatever its
+context; then it counts what it left running
+(`ServerStats.ShutdownAbandoned`) and returns the context's error, or one
+that matches `context.DeadlineExceeded` when its own bound ended the wait. `Close`
 is `Shutdown` with a context of 5 seconds, and returns
 `context.DeadlineExceeded` when it stopped waiting. Both may be called more
 than once, at the same time, and from a callback.
@@ -345,6 +354,7 @@ than once, at the same time, and from a callback.
 - **`Outbox`** makes webhook notifications durable. Each is recorded there before it is handed to the sender and removed when the webhook has confirmed it, or has refused it for good, or when its subscription is gone, or after `NotificationTTL`. What is recorded and not on its way is handed to the sender again when the VTN starts and every `RedeliverEvery`. One callback URL gets one notification at a time, the oldest first, so the order holds across a restart; a webhook that is down holds back its own notifications and no others. The outbox takes the clients whose subscriptions the notifications are for in turn, one step of a delivery each, so a client with many callback URLs delays another's notification by a turn. It calls the `Outbox`, the `Store` and the sender on goroutines of their own: the `Outbox` and the `Store` within `StoreTimeout`, the sender within `NotificationTimeout`, both until `Shutdown`. A call that has not returned by then is given up and counted (`AbandonedCalls`); until it returns no other call of its kind is made (of the sender: for the same subscriber, and for another while 8 subscribers each have one), and what is recorded stays recorded, to be delivered once it has. Recording a notification (`AddDelivery`) that is given up sends it only if it was recorded after all; one that cannot be recorded, also while an earlier recording has not returned, is sent once, unrecorded. Delivery is at least once: a VTN that stops between the webhook's answer and the removal sends that one again. A recorded notification is sent with the bearer token its subscription has for the callback URL at the time it is sent, and is given up, and logged, once the subscription no longer names that URL. An Outbox that also implements `storage.URLOutbox` (`DeliveriesTo`) is asked for the notifications of one URL; otherwise the VTN reads them all and picks them out. `storage.Memory` and `storage.File` are outboxes, and so are the stores of [examples/storage](examples/storage/README.md); `Webhooks` has to be a `ConfirmingSender`, which `*webhook.Sender` is. Notifications by MQTT and over WebSockets are not kept.
 - **`Limiter`** is asked once per request, after the token was checked and the scope found sufficient, with the client ID (empty for a request without a token on a VTN with `AllowAnonymous`) and the operation as the metrics name it. A refusal is answered 429 with a problem object and `Retry-After` in whole seconds, rounded up. `NewRateLimiter` is a token bucket per client ID: `perSecond` on average, `burst` at once; a `perSecond` of 0 or less, or NaN, takes no request, and +Inf takes every request. It guards against a client gone wrong; what arrives without a valid token never reaches it, and is a gateway's to limit.
 - **`Authorizer`** is a supplemental decision point: asked once per operation, after the VTN's own checks (token, scope, `Limiter`, path, body, the object the client may see, the access rules of a write) and before any effect, with the client ID and scopes the `Validator` returned, the operation, the object type and ID, a copy of the object and of the query; and before each notification by webhook, WebSocket or to the MQTT topics of one VEN, with the mechanism, subscription and callback URL or topic. It can only refuse: its error selects the answer ([ERRORS.md](ERRORS.md#in-the-vtn)), a panic refuses with 500, and an allow after `Shutdown` (or `Close`) or after the client left refuses with `ErrDecisionEnded` (503). A refused notification is dropped, the subscription kept; so is one whose decision has not come within `NotificationTimeout`. The VTN keeps no grant: see [SECURITY.md](SECURITY.md#decision-points) and [LIMITATIONS.md](LIMITATIONS.md#decision-points).
+- **`DecisionTimeout`** bounds each call of a decision hook on the path of a request, whatever the request's context: the `Validator`, the `Limiter`, the `Authorizer` deciding about a request, and the `Verify` of `Webhooks` (all the callback URLs of one subscription together). Each runs on a goroutine of its own while the request waits for it. A decision not had within the bound is refused: the request is answered 503 with `ErrDecisionTimedOut`, nothing is done on its behalf, and the call is given up and counted (`DecisionStats`); its answer, when it comes, is discarded (`Late`). A call keeps its place until it returns: at most 512 calls of each hook run, those given up on included, and 64 for one client network address; a request past that is refused the same way without a call (`NotCalled`). A hook that panics or calls `runtime.Goexit` refuses with 500. Zero is 10 seconds; more than `MaxDecisionTimeout` (a minute) is a configuration error.
 - **`OnRequestDone`** and **`OnAuthorization`** report every request (`RequestReport`, with a `RequestOutcome` such as `scope`, `hidden` or `refused`) and every decision (`AuthorizationDecision`), joined by the request's `ID`; see [OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts). `MetricsExtensions` says which optional interfaces of `Metrics` the VTN found.
 - **`Limits`** bounds what one client keeps: `Subscriptions` (100 when zero), `VENs`, `Resources` and `Reports` (no limit when zero), and `CallbackURLs`, the distinct callback URLs of one subscription (16 when zero). With an `Outbox`, `Deliveries` (10000 when zero) and `DeliveryBytes` (64 MiB when zero: bodies, callback URLs and tokens) bound the webhook notifications the subscriptions of one client have recorded there and not yet delivered; a notification past either is neither recorded nor sent, and a warning is logged once until one is recorded again. A negative value is no limit. A create past a limit is answered 409 with a problem that names it; the client can delete some and try again. Creates that a limit applies to reserve the quota of their client for that kind, so two of them never both take the last place; creates of other clients, and of other kinds, do not wait for them. The callback URLs of a subscription are verified four at a time, and the first that fails in the order of `objectOperations` is the one reported. OpenADR 3.1.0 sets no such limits: see [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 - **`NotifyReads`** makes a subscription to `READ` mean something: every object that is read, by ID or in a search, is notified of to the subscribers that asked for `READ` of its type and may see it, by webhook and over WebSockets. Not by MQTT, which has no topic for it. It is one notification per object per read, and off by default.
@@ -445,7 +455,7 @@ func (*Sender) Send(callbackURL, bearerToken string, body []byte)
 func (*Sender) SendConfirmed(callbackURL, bearerToken string, body []byte, done func(error))
 func (*Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
 func (*Sender) Close(ctx) error
-func (*Sender) Stats() SenderStats   // Delivered, Failed, Dropped, AbandonedRequests, ObservationsDropped, ObservationsDiscarded, AbandonedCallbacks
+func (*Sender) Stats() SenderStats   // Delivered, Failed, Dropped, AbandonedRequests(Running), RequestsNotMade, Observations..., AbandonedCallbacks(Total)
 
 type SenderConfig struct {
 	HTTPClient    *http.Client   // default: no redirects, public addresses only
@@ -462,8 +472,8 @@ type SenderConfig struct {
 }
 ```
 
-- **Lifecycle.** `NewSender` starts the workers. `Close` stops accepting, and waits until what is queued is delivered or given up on and the callbacks for it have been made, or until its context ends; then the requests on their way are cancelled, what is still queued is given up on unsent (its done functions are still called, possibly after `Close` returned), the Metrics callbacks and log entries still waiting are discarded, one that runs is abandoned, all of it counted in `Stats`, and `Close` returns the context's error. After that `Send` does nothing. A `Close` from a Metrics callback, a done function or the Logger's handler returns at once, and the Sender goes on in the same way; see [Concurrency](#concurrency).
-- **Callbacks.** The workers run no code of the application but an `HTTPClient`'s request. The Metrics and the Logger's entries are made on a goroutine of the Sender's own, one at a time and in order, after the event; at most `ObservationQueue` wait, and past that they are dropped and counted. The done functions of `SendConfirmed` and `SendFor` run on another goroutine of the Sender's own, one at a time, for a notification that was queued, and on the caller's goroutine for one that was not (the Sender is closed, the queue is full). A notification counts against the queue until its done function has returned, so done functions that block fill the queue rather than hold up deliveries. A request of an `HTTPClient` that has not returned a second after its `Timeout` is abandoned: the attempt fails, and it is counted (`AbandonedRequests`).
+- **Lifecycle.** `NewSender` starts the workers. `Close` stops accepting, and waits until what is queued is delivered or given up on and the callbacks for it have been made, or until its context ends, and for at most 30 seconds whatever its context; then the requests on their way are cancelled, what is still queued is given up on unsent (its done functions are still called, possibly after `Close` returned), the Metrics callbacks and log entries still waiting are discarded, one that runs is abandoned, all of it counted in `Stats`, and `Close` returns the context's error, or one that matches `context.DeadlineExceeded` when its own bound ended the wait. After that `Send` does nothing. A `Close` from a Metrics callback, a done function or the Logger's handler returns at once, and the Sender goes on in the same way, within the same bound; see [Concurrency](#concurrency).
+- **Callbacks.** The workers run no code of the application but an `HTTPClient`'s request. The Metrics and the Logger's entries are made on a goroutine of the Sender's own, one at a time and in order, after the event; at most `ObservationQueue` wait, and past that they are dropped and counted. The done functions of `SendConfirmed` and `SendFor` run on another goroutine of the Sender's own, one at a time, for a notification that was queued, and on the caller's goroutine for one that was not (the Sender is closed, the queue is full). A notification counts against the queue until its done function has returned, so done functions that block fill the queue rather than hold up deliveries. A request of an `HTTPClient` that has not returned a second after its `Timeout` is abandoned: the attempt fails, and it is counted (`AbandonedRequests`). Until it returns (`AbandonedRequestsRunning`), no other request is made to the same webhook host, nor to any host while four times `Workers` of them run: such an attempt fails without a request, as one the webhook did not answer, and is counted (`RequestsNotMade`).
 - **`Send` never blocks.** A notification for a full queue is dropped, logged and given to `OnDropped`.
 - **Order.** Notifications for one callback URL are delivered one at a time, in the order they were sent, retries included. A webhook host (the host name of the callback URL) has one request on its way at a time and its own share of the queue, and the hosts take turns. A notification that waits for its next attempt holds no worker: a webhook that is slow, down or asks to wait delays its own notifications and fills its own share of the queue only. Notifications to different callback URLs on one host are delivered one after another.
 - **Retries.** A network failure, a 5xx, a 408 and a 429 are tried again, `Attempts` times in all. A webhook that sends `Retry-After` with such an answer, as whole seconds or an HTTP date, is waited for that long, up to `MaxBackoff`. Any other answer outside 2xx, redirects included, is final.
@@ -483,18 +493,28 @@ type Handler struct {
 	Version      openadr.Version                                    // of the VTN: 3.1.0 (default) or 3.0.1
 	Logger       *slog.Logger                                       // what it refuses and fails on; nil: silent
 
-	Authorize      func(ctx context.Context, req *NotificationRequest) error // optional: before Notify
-	OnNotification func(NotificationReport)                                  // optional: every request
+	Authorize       func(ctx context.Context, req *NotificationRequest) error // optional: before Notify
+	DecisionTimeout time.Duration                                             // bound of Authorize; 10 s, at most 1 min
+	OnNotification  func(NotificationReport)                                  // optional: every request
 }
+func (*Handler) DecisionStats() DecisionStats // Running, Abandoned, AbandonedTotal, Late, NotCalled
 
-var ErrDecisionEnded error // matches openadr.ErrUnavailable
+var ErrDecisionEnded error    // matches openadr.ErrUnavailable
+var ErrDecisionTimedOut error // matches openadr.ErrUnavailable
 ```
 
 `Authorize` is asked after the token and the decoding, before `Notify`, with a
 copy of the notification, whether the token was checked, and the remote
 address and TLS state of the connection. An error refuses (403; 503 for one
-that matches `openadr.ErrUnavailable`), a panic refuses with 500, and an allow
-after the request ended refuses with `ErrDecisionEnded` (503). `OnNotification`
+that matches `openadr.ErrUnavailable`), a panic or `runtime.Goexit` refuses
+with 500, and an allow after the request ended refuses with
+`ErrDecisionEnded` (503). It runs on a goroutine of its own, within
+`DecisionTimeout` whatever the request's context: one that has not returned
+by then refuses with `ErrDecisionTimedOut` (503, the VTN sends the
+notification again), and is counted (`DecisionStats`) until it returns, and
+after; its answer is discarded. A call keeps its place until it returns: at
+most 256 run, and 32 for one sender address; a notification past that is
+refused the same way without a call. `OnNotification`
 receives a `NotificationReport` for every request, with a
 `NotificationOutcome`; see [OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts).
 
@@ -523,21 +543,21 @@ type Broker struct { URL, ClientID, Username, Password string; TLS *tls.Config; 
 func NewPublisher(PublisherConfig) (*Publisher, error)     // PublisherConfig{Broker, Queue, Logger, Metrics}
 func (*Publisher) Publish(topic string, body []byte)
 func (*Publisher) Close(ctx) error
-func (*Publisher) Stats() PublisherStats      // Published, Dropped, Discarded, LateAcks, ObservationsDropped, ObservationsDiscarded, AbandonedCallbacks
+func (*Publisher) Stats() PublisherStats      // Published, Dropped, Discarded, LateAcks, Observations..., AbandonedCallbacks(Total), AbandonedDials(Total)
 
 func NewSubscriber(SubscriberConfig) (*Subscriber, error)  // SubscriberConfig{Broker, Topics, Notify, Queue, Logger, Metrics}
 func (*Subscriber) Ready(ctx) error
 func (*Subscriber) Sessions() int
 func (*Subscriber) Shutdown(ctx) error
 func (*Subscriber) Close() error              // Shutdown for at most 5 s
-func (*Subscriber) Stats() SubscriberStats    // Received, Delivered, Dropped, Discarded, LateAcks, Observations..., AbandonedCallbacks
+func (*Subscriber) Stats() SubscriberStats    // Received, Delivered, Dropped, Discarded, LateAcks, Observations..., AbandonedCallbacks(Total), AbandonedDials(Total)
 ```
 
 - **`Broker.URL`** is `mqtt://host` (port 1883) or `mqtts://host` (port 8883, TLS). `ClientID` has to be unique among the clients of a broker: two connections with one ID take each other's place.
 - **Neither constructor waits for the broker.** The connection is made in the background and made again when it is lost, with `Backoff` doubling up to a minute. `Subscriber.Ready` waits for the first subscription.
-- **`Publisher`**: `Publish` never blocks; notifications wait in a queue while the broker is away and are dropped, logged and given to `Metrics.OnDropped` when it is full. They reach the broker in order, at QoS 1; one that failed is sent again on the next connection before anything after it. A notification MQTT cannot carry (a topic with a wildcard or NUL, a topic or body too long) is dropped, logged and given to `Metrics.OnDropped` instead, and the connection is kept. `Close` waits for the queue to drain or its context to end; when the context ends, what is queued and a notification the broker has not acknowledged are given up and counted (`Discarded`), the Publisher stops, and `Close` waits, within its context, for the callbacks handed over before; those still waiting are discarded and one that runs is abandoned, and `Close` returns the context's error.
+- **`Publisher`**: `Publish` never blocks; notifications wait in a queue while the broker is away and are dropped, logged and given to `Metrics.OnDropped` when it is full. They reach the broker in order, at QoS 1; one that failed is sent again on the next connection before anything after it. A notification MQTT cannot carry (a topic with a wildcard or NUL, a topic or body too long) is dropped, logged and given to `Metrics.OnDropped` instead, and the connection is kept. `Close` waits for the queue to drain or its context to end, and for at most 30 seconds whatever its context; when the context or that bound ends, what is queued and a notification the broker has not acknowledged are given up and counted (`Discarded`), the Publisher stops, and `Close` waits, within its context, for the callbacks handed over before; those still waiting are discarded and one that runs is abandoned, and `Close` returns the context's error (one that matches `context.DeadlineExceeded` when its own bound ended the wait). Each connection attempt, the TLS handshake and the callbacks of `Broker.TLS` with it, runs on a goroutine of its own: one that has not returned within 30 seconds, or when the Publisher or Subscriber stops, is given up and counted (`AbandonedDials`); until it returns no other attempt is made, and a connection it makes then is closed.
 - **Callbacks.** The Metrics and the Logger's entries of a `Publisher` and a `Subscriber` never run on a goroutine that publishes or reads the connection, nor on the caller of `Publish`: they are made on a goroutine of their own, one at a time and in order, after the event. At most 256 wait; past that they are dropped and counted (`ObservationsDropped`). `OnReceived` runs just before `Notify`, on its goroutine.
-- **`Subscriber`**: `Notify` is called for one notification at a time, in the order the broker delivers them, on a goroutine that does not read the connection, and not after `Close` has returned. What arrives meanwhile waits in a queue (`Queue`, 256) and is acknowledged to the broker when it is queued; one that arrives while the queue is full is dropped, counted (`Dropped`), logged and given to `Metrics.OnDropped`. So a `Notify` that is slow does not stop the keep-alive, and the connection is kept. A message that is not a notification is logged and skipped. `Ready` also waits for the callbacks handed over before it, `OnConnected` among them. `Shutdown` disconnects, ends the context of `Notify`, discards and counts what was received and not yet handed to `Notify`, and waits for a `Notify` in progress and for the callbacks until its context ends; then it abandons what still runs (`AbandonedCallbacks`) and returns the context's error. `Close` is `Shutdown` with 5 seconds, and returns `context.DeadlineExceeded` when it abandoned a callback.
+- **`Subscriber`**: `Notify` is called for one notification at a time, in the order the broker delivers them, on a goroutine that does not read the connection, and not after `Close` has returned. What arrives meanwhile waits in a queue (`Queue`, 256) and is acknowledged to the broker when it is queued; one that arrives while the queue is full is dropped, counted (`Dropped`), logged and given to `Metrics.OnDropped`. So a `Notify` that is slow does not stop the keep-alive, and the connection is kept. A message that is not a notification is logged and skipped. `Ready` also waits for the callbacks handed over before it, `OnConnected` among them. `Shutdown` disconnects, ends the context of `Notify`, discards and counts what was received and not yet handed to `Notify`, and waits for a `Notify` in progress and for the callbacks until its context ends, and for at most 30 seconds whatever its context; then it abandons what still runs (`AbandonedCallbacks`) and returns the context's error, or one that matches `context.DeadlineExceeded` when its own bound ended the wait. `Close` is `Shutdown` with 5 seconds, and returns `context.DeadlineExceeded` when it abandoned a callback.
 - **Late acknowledgements.** An acknowledgement from the broker that nothing waits for (the answer to a publish or a subscription that was given up on, which came after all, or one that answers nothing) is dropped and completes no other request. A `Metrics` that also implements `LateAckMetrics`, one method `OnLateAck()`, is told of each; `Metrics` itself is unchanged.
 - **What is missed.** Sessions are clean: what is published while a subscriber is disconnected is not delivered later. `Sessions` grows with every reconnect; a client that must not miss a change reads from the VTN when it does. A message may also arrive twice.
 - **Topics** come from the VTN: `MQTTTopics` on the clients, with one of the twelve sets (`client.EventsForVEN(venID)`, `client.AllEvents()`, ...). `Topics.All` is a filter for the other three; `Create` is empty for a single object.
@@ -557,7 +577,7 @@ func (*Subscriber) Ready(ctx) error
 func (*Subscriber) Sessions() int
 func (*Subscriber) Shutdown(ctx) error
 func (*Subscriber) Close() error              // Shutdown for at most 5 s
-func (*Subscriber) Stats() Stats              // Received, Delivered, Dropped, Discarded, Observations..., AbandonedCallbacks
+func (*Subscriber) Stats() Stats              // Received, Delivered, Dropped, Discarded, Observations..., AbandonedCallbacks(Total)
 
 // in package client:
 func (*VEN) NotificationStream(ctx) (*NotificationStream, error)   // likewise on *BL
@@ -655,7 +675,7 @@ local network: service type `_openadr3._tcp`.
 func Browse(ctx, Options) ([]VTN, error)                // Options{Timeout, First}
 func Advertise(Advertisement) (*Advertiser, error)      // Advertisement{Instance, Host, Port, BasePath, Version,
 func (*Advertiser) Close() error                        //   LocalURL, ProgramNames, NoAuth, OpenAPIURL, Logger}
-func (*Advertiser) Stats() AdvertiserStats              // SendFailures, ReceiveFailures, LogEntriesDropped, LogEntriesDiscarded, AbandonedLogCalls
+func (*Advertiser) Stats() AdvertiserStats              // SendFailures, ReceiveFailures, LogEntriesDropped, LogEntriesDiscarded, AbandonedLogCalls(Total)
 
 type VTN struct {
 	Instance, Host string; Port int; Addrs []netip.Addr
@@ -785,8 +805,11 @@ token endpoint: its `TokenOutcome`, the client ID claimed and whether it
 authenticated, the scopes issued; never the secret or the token.
 
 A `Validator` is a delegated decision point: the VTN takes the identity it
-returns as proven. One that panics is answered 500, and one that accepts
-after the request's context ended is answered 503 and has no effect; see
+returns as proven. It runs on a goroutine of its own, within
+`server.Config.DecisionTimeout`. One that panics or calls `runtime.Goexit`
+is answered 500, one that accepts after the request's context ended is
+answered 503 and has no effect, and one that has not returned within the
+bound is answered 503 (`server.ErrDecisionTimedOut`); see
 [SECURITY.md](SECURITY.md#decision-points).
 
 `JWTValidator` validates JSON Web Tokens signed by an identity provider:
@@ -814,8 +837,8 @@ type JWTConfig struct {
 - `client.VEN` and `client.BL` are safe for concurrent use. Calls are independent HTTP exchanges; only one token request runs at a time, and a call waits for it no longer than its own context lets it.
 - `server.Server` is safe for concurrent use, as `http.Handler` requires. A create, update or delete reserves, from the look-up of the stored object to the write, what it reads and what its write decides: the object it replaces or deletes, the ven of a resource, and the quota of a client that `Limits` counts. Writes whose reservations differ run at the same time, and the VTN holds no lock while it calls the store; a write's store calls run on a goroutine of their own, for at most `StoreTimeout`. A write that needs a reservation another write holds waits for it for at most `WriteWait` and as long as its request's context lets it, and is then answered 503; at most 16 wait for one. A store may call the VTN, also to write, but not to write what the write in progress reserved: that waits for it as any other write, and is answered 503 after `WriteWait`. The body of an update is read first, so an update applies to the object as stored when its body has arrived, and a body error (400, 413, 415) is answered before a 404 of the ID in the path. Of two updates of one object, the one that comes later wins.
 - `storage.Memory`, `storage.File`, `auth.Issuer`, `auth.JWTValidator`, `webhook.Sender`, `mqtt.Publisher`, `mqtt.Subscriber`, `websocket.Subscriber` and `discovery.Advertiser` are safe for concurrent use, `Close` included: it may be called more than once and from several goroutines at the same time. A `client.NotificationStream` is read by one goroutine at a time, and may be closed from any. A `webhook.Handler` calls `Notify` from the goroutine of each request.
-- The subscribers of `notification/mqtt` and `notification/websocket` may be closed from their own `Notify`, `Dial`, Metrics callbacks and Logger: `Close` and `Shutdown` return there once the Subscriber has stopped receiving, without waiting for the callbacks, also when two callbacks call them at the same time, and no `Notify` begins after they have returned. From any other goroutine they wait until the Subscriber has stopped and a `Notify` in progress has returned, for at most 5 seconds (`Close`) or until the context of `Shutdown` ends.
-- `webhook.Sender` and `mqtt.Publisher` may be closed from their own Metrics callbacks, the done functions of `SendConfirmed` and `SendFor` and the Logger's handler. These run on goroutines of the Sender's or the Publisher's own, which `Close` would wait for: there `Close` stops accepting notifications and returns `nil` at once, also when two callbacks call it at the same time, and the Sender or Publisher goes on until what is queued has been delivered or given up on, or has reached the broker, or until the context of that `Close` ends. The goroutine is told apart by its ID, as for the subscribers. The done function of a notification the Sender did not queue runs on the caller's goroutine, where a `Close` waits.
+- The subscribers of `notification/mqtt` and `notification/websocket` may be closed from their own `Notify`, `Dial`, Metrics callbacks and Logger: `Close` and `Shutdown` return there once the Subscriber has stopped receiving, without waiting for the callbacks, also when two callbacks call them at the same time, and no `Notify` begins after they have returned. From any other goroutine they wait until the Subscriber has stopped and a `Notify` in progress has returned, for at most 5 seconds (`Close`) or until the context of `Shutdown` ends, and at most 30 seconds.
+- `webhook.Sender` and `mqtt.Publisher` may be closed from their own Metrics callbacks, the done functions of `SendConfirmed` and `SendFor` and the Logger's handler. These run on goroutines of the Sender's or the Publisher's own, which `Close` would wait for: there `Close` stops accepting notifications and returns `nil` at once, also when two callbacks call it at the same time, and the Sender or Publisher goes on until what is queued has been delivered or given up on, or has reached the broker, or until the context of that `Close`, or its bound of 30 seconds, ends. The callback is told apart by the frame through which the module calls the application's code, as for the subscribers: a `Close` called, while a callback of the component runs, from a callback of another component of the module does not wait either. The done function of a notification the Sender did not queue runs on the caller's goroutine, where a `Close` waits.
 - Callbacks and metrics hooks run without a lock of the module held. Those of the webhook sender, the MQTT publisher and subscribers, the WebSocket subscriber and the advertiser, but `Notify` and `OnReceived`, are made after the event on a goroutine of the component's own, and may be dropped (counted) when too many wait; see [OBSERVABILITY.md](OBSERVABILITY.md#counters). `auth.JWTValidator` and `auth.Issuer` call their `Now` with no lock held. One that does not return normally is logged and the module goes on; see [OBSERVABILITY.md](OBSERVABILITY.md#callbacks-that-do-not-return-normally).
 - The domain types are plain values. Copying one copies its slices by reference: do not modify an object that has been handed to a store.
 

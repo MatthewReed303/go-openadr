@@ -64,6 +64,21 @@ in [INTEROP.md](INTEROP.md), the security consequences in
 - A `SenderConfig.HTTPClient` whose request does not end with its context
   is abandoned a second after the request's `Timeout`, or at once when
   `Close(ctx)` runs out of time, and keeps its goroutine until it returns.
+  While it runs, no other request is made to the same webhook host, nor to
+  any host while four times `Workers` of them run: those attempts fail
+  without a request (`SenderStats.RequestsNotMade`), and the notifications
+  are given up once their `Attempts` are used.
+- `Close` of `webhook.Sender` and `mqtt.Publisher`, and `Shutdown` of the
+  VTN and of the MQTT and WebSocket `Subscriber`s, wait at most 30 seconds
+  whatever their context, a bound that cannot be configured; past it they
+  give up and count what they left, as when their context ends.
+- A connection attempt of `mqtt.Publisher` or `mqtt.Subscriber` (TCP, the
+  TLS handshake with the callbacks of `Broker.TLS`, CONNECT) runs on a
+  goroutine of its own. One that has not returned within 30 seconds, or
+  when the Publisher or Subscriber stops, is given up and counted
+  (`AbandonedDials`); it keeps its goroutine until it returns, no other
+  attempt is made meanwhile (the queue of a Publisher fills, then drops
+  and counts), and a connection it makes then is closed.
 - The `Notify` of the MQTT and WebSocket `Subscriber`s is fed from a queue
   of `SubscriberConfig.Queue` (256). A notification that arrives while it
   is full is dropped; an MQTT one has already been acknowledged to the
@@ -108,6 +123,26 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   only a `WebhookSender` of the application's own is affected. A
   `Publish` of the MQTT publisher that has not returned holds up every
   MQTT notification so.
+- The other calls of the application's code that the VTN gives up on, at
+  their bound, when they ignore their context are budgeted the same way:
+  the `Authorizer`'s decisions about notifications, at most one given up
+  on per subscriber and 16 in all; the store calls of writes, one per
+  object and 16 in all; and the reads of the store and the calls of
+  `Config.Now` that prepare notifications, and those of `Config.Now` by
+  the outbox, one of each in all (`ServerStats.AbandonedCallsRunning`).
+  None of these can be configured.
+  Past that the call is not made, and counted (`CallsRefused`): a
+  notification is refused (`NotificationsUndecided`), a read fails, a
+  write is answered 503 at once.
+- The decision hooks of a request (`Validator`, `Limiter`, the
+  `Authorizer` of a request, the `Verify` of `Config.Webhooks`) and
+  `webhook.Handler.Authorize` run on a goroutine of their own, within
+  `DecisionTimeout` (10 seconds by default, at most a minute). One that
+  ignores its context keeps its goroutine, and its place, until it
+  returns: at most 512 calls of each hook of the VTN (256 for the
+  `Handler`), and 64 (32) for one network address; a request past that is
+  answered 503 without a call. The address is not an identity: a gateway
+  or NAT in front of the VTN makes its clients one source.
 - With an `Outbox`, `Config.Now` gives the time of each record while
   notifications are prepared, within `NotificationTimeout`: a notification
   whose clock has not answered by then is sent once, unrecorded. A call of
@@ -120,10 +155,19 @@ in [INTEROP.md](INTEROP.md), the security consequences in
 - `ServerStats.AbandonedCalls` counts calls given up, not those still
   running; `ShutdownAbandoned` counts per `Shutdown` or `Close` that ran
   out of time, so two of them count what they left twice.
-- A `client.VEN` or `client.BL` has no `Close`. A token request that the
-  calls waiting for it gave up on runs on for up to 30 seconds, a bound
-  that cannot be configured (the `http.Client`'s `Timeout` ends it sooner
-  when shorter), with its goroutine and connection.
+- A `client.VEN` or `client.BL` has no `Close`. A token request is waited
+  for at most 30 seconds, a bound that cannot be configured (the
+  `http.Client`'s `Timeout` ends it sooner when shorter), whatever the
+  contexts of the calls. One whose transport does not end it then is
+  given up: it keeps its goroutine and connection until it returns, no
+  other token request is made meanwhile, and a call that needs a new token
+  fails at once (`ErrTokenFetchRunning`, `TokenStats`).
+- `auth.JWTValidator` waits for a fetch of the provider's key set for the
+  `HTTPClient`'s `Timeout` (10 seconds without one), at most a minute,
+  and for `JWTConfig.Now` after a fetch for a second. One that does not
+  return then is given up and counted (`JWTStats`): it keeps its
+  goroutine until it returns, and no other fetch is made meanwhile, so a
+  token signed with a key not yet known is refused until it has.
 - `discovery.Advertiser` keeps at most 64 log entries waiting, and its
   `Close` waits at most 5 seconds for them; neither can be configured. A
   `Close` from the Logger's handler while another goroutine's `Close` waits
@@ -156,9 +200,10 @@ not cover:
   deliver what arrives to `Notify`, which decides.
 - **Discovery.** `discovery.Browse` returns addresses; nothing it finds is
   trusted until the VTN at that address is reached over TLS and authenticated.
-- **Code that ends the request's goroutine.** A `Validator`, `Limiter`,
-  `Authorizer` or store that calls `runtime.Goexit` on the goroutine of a
-  request ends that request: `net/http` closes the connection without an
+- **Code that ends the request's goroutine.** A store or a `Metrics`
+  callback that calls `runtime.Goexit` on the goroutine of a request ends
+  that request (the `Validator`, `Limiter` and `Authorizer` of a request run
+  on goroutines of their own, and one that does is answered 500): `net/http` closes the connection without an
   answer. What the store did before it ended stays done, and is not notified.
 
 ## Verification
