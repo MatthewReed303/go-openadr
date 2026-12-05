@@ -56,11 +56,11 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   Sender drops once the queue is full.
 - The webhook sender keeps owners apart by the owner it is given: the VTN
   passes the client ID of the subscription. When as many clients as there
-  are `Workers` each have webhooks that do not answer, every worker can be
-  in a request to one of them for up to `Timeout` (10 seconds) per
-  attempt, and a notification of another client waits up to that long for
-  a worker; none is lost for it. More `Workers` or a shorter `Timeout`
-  shorten that wait.
+  are `Workers` (8 by default) each have webhooks that do not answer,
+  every worker can be in a request to one of them for up to `Timeout` (10
+  seconds) per attempt, and a notification of another client waits up to
+  that long for a worker; none is lost for it. More `Workers` or a shorter
+  `Timeout` shorten that wait.
 - A `SenderConfig.HTTPClient` whose request does not end with its context
   is abandoned a second after the request's `Timeout`, or at once when
   `Close(ctx)` runs out of time, and keeps its goroutine until it returns.
@@ -90,22 +90,31 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   waiting), counted (`ServerStats.NotificationsDropped`) and announced
   with the next one handed over for that object and subscriber
   (`NotificationLossMetrics`, `lost_before`); the subscriber is not told
-  over the mechanism itself. A `Send` of the application's that has not
-  returned within `NotificationTimeout` keeps its goroutine until it
-  returns, and until then that subscriber's webhook notifications are
-  dropped, counted; when 8 subscribers each have one, so are those of
-  every other subscriber. A `Publish` that has not returned holds up every
-  MQTT notification so. `Shutdown` hands over what waits for at most 2
-  seconds (a bound that cannot be configured) and its context, and then
+  over the mechanism itself. `Shutdown` hands over what waits for at most
+  2 seconds (a bound that cannot be configured) and its context, and then
   discards what is left (counted).
+- A call of `Config.Webhooks` (`Send`, `SendFor`, `SendConfirmed`) that
+  has not returned within `NotificationTimeout`, from a hand-off or from
+  the outbox, is given up (`ServerStats.AbandonedCalls`) and keeps its
+  goroutine until it returns. At most 1 such call per subscriber, and 8
+  in all, are outstanding; none of these can be configured. While a
+  subscriber has one, its other webhook notifications are refused, and
+  while 8 subscribers each have one, so are those of every other
+  subscriber: a hand-off is dropped and counted
+  (`ServerStats.NotificationsDropped`), and a delivery of the outbox stays
+  recorded until the calls return. `webhook.Sender` returns at once, so
+  only a `WebhookSender` of the application's own is affected. A
+  `Publish` of the MQTT publisher that has not returned holds up every
+  MQTT notification so.
 - With an `Outbox`, `Config.Now` gives the time of each record while
   notifications are prepared, within `NotificationTimeout`: a notification
   whose clock has not answered by then is sent once, unrecorded. A call of
-  the `Outbox`, the `Store` or the sender that the outbox gave up on keeps
-  its goroutine until it returns, and until then the outbox makes no other
-  call of its kind: what is recorded waits, and a notification that cannot
-  be recorded meanwhile is sent once, unrecorded. A write served while
-  `Shutdown` runs may not record its notifications.
+  the `Outbox` or the `Store` that the outbox gave up on keeps its
+  goroutine until it returns, and until then the outbox makes no other
+  call of its kind (for the sender, see above): what is recorded waits,
+  and a notification that cannot be recorded meanwhile is sent once,
+  unrecorded. A write served while `Shutdown` runs may not record its
+  notifications.
 - `ServerStats.AbandonedCalls` counts calls given up, not those still
   running; `ShutdownAbandoned` counts per `Shutdown` or `Close` that ran
   out of time, so two of them count what they left twice.

@@ -60,7 +60,7 @@ type SenderConfig struct {
 	// Queue. A notification for a full queue is dropped.
 	Queue int
 	// Workers is the number of deliveries that run at once, each to a
-	// host of its own; 4 when zero.
+	// host of its own; 8 when zero.
 	Workers int
 	// Logger receives failed and dropped deliveries, on the goroutine of
 	// the Metrics (see Metrics), never on a worker. Nil disables logging.
@@ -132,7 +132,7 @@ type SenderStats struct {
 // of the workers (at least one) with a request on its way, and at most an
 // eighth of what may wait in all (no less than Queue). So the webhooks of
 // one owner, however many hosts they are on, slow or hanging, take one
-// worker of the default four: it takes as many owners as there are workers
+// worker of the default eight: it takes as many owners as there are workers
 // to hold them all, and then a notification of another owner waits at
 // most for a request's Timeout. When what may wait is full
 // in all, a notification of an owner takes the place of the newest
@@ -338,7 +338,7 @@ func NewSender(cfg SenderConfig) *Sender {
 		cfg.Queue = 256
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = 4
+		cfg.Workers = 8
 	}
 	if cfg.ObservationQueue <= 0 {
 		cfg.ObservationQueue = 256

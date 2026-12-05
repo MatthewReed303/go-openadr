@@ -257,7 +257,7 @@ type Sender struct {
 
 Sender delivers notifications to webhooks. Notifications for one callback URL are delivered in the order they were sent, one at a time. A webhook host has at most one request on its way and at most Queue notifications waiting, and a notification that waits for its next attempt holds no worker: a webhook that is slow, down or asks to wait delays its own notifications and fills its own share of the queue, and nothing else.
 
-Notifications given with SendFor belong to an owner, such as the client of a VTN whose subscription they are for: an owner has at most an eighth of the workers (at least one) with a request on its way, and at most an eighth of what may wait in all (no less than Queue). So the webhooks of one owner, however many hosts they are on, slow or hanging, take one worker of the default four: it takes as many owners as there are workers to hold them all, and then a notification of another owner waits at most for a request's Timeout. When what may wait is full in all, a notification of an owner takes the place of the newest notification of the owner with the most waiting, which is dropped, if that owner has more waiting: owners with a backlog do not keep out those without one.
+Notifications given with SendFor belong to an owner, such as the client of a VTN whose subscription they are for: an owner has at most an eighth of the workers (at least one) with a request on its way, and at most an eighth of what may wait in all (no less than Queue). So the webhooks of one owner, however many hosts they are on, slow or hanging, take one worker of the default eight: it takes as many owners as there are workers to hold them all, and then a notification of another owner waits at most for a request's Timeout. When what may wait is full in all, a notification of an owner takes the place of the newest notification of the owner with the most waiting, which is dropped, if that owner has more waiting: owners with a backlog do not keep out those without one.
 
 The application's code that reports what became of a notification (the Metrics, the Logger's handler, the done function of SendConfirmed) never runs on a worker: see Metrics and SendConfirmed.
 
@@ -355,7 +355,7 @@ type SenderConfig struct {
 	// Queue. A notification for a full queue is dropped.
 	Queue int
 	// Workers is the number of deliveries that run at once, each to a
-	// host of its own; 4 when zero.
+	// host of its own; 8 when zero.
 	Workers int
 	// Logger receives failed and dropped deliveries, on the goroutine of
 	// the Metrics (see Metrics), never on a worker. Nil disables logging.
