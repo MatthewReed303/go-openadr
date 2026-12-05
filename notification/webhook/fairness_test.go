@@ -157,10 +157,11 @@ func (h *hangingHosts) route(s *Sender) {
 	}
 }
 
-// One owner's notifications to webhooks that do not answer have half the
-// workers at most, with the default configuration: another owner's is
-// delivered at once, not after their timeout.
-func TestSenderOwnerHasHalfTheWorkers(t *testing.T) {
+// The notifications of one owner to webhooks that do not answer have one
+// worker of the default four at most: two owners with two such webhooks
+// each leave two workers, and another owner's notification is delivered at
+// once, not after their timeout.
+func TestSenderOwnerHasItsShareOfTheWorkers(t *testing.T) {
 	h := newHangingHosts(t)
 	s := NewSender(SenderConfig{AllowInsecure: true})
 	h.route(s)
@@ -171,10 +172,11 @@ func TestSenderOwnerHasHalfTheWorkers(t *testing.T) {
 	}()
 	for round := range 3 {
 		for i := range 4 {
-			s.SendFor("peer", "http://hang"+string(rune('a'+i))+".example/hook", "", []byte("n"), nil)
+			owner := "peer-" + string(rune('a'+i%2))
+			s.SendFor(owner, "http://hang"+string(rune('a'+i))+".example/hook", "", []byte("n"), nil)
 		}
 		if round == 0 {
-			waitFor(t, "two requests of the owner", func() bool { return h.now.Load() == 2 })
+			waitFor(t, "one request of each owner", func() bool { return h.now.Load() == 2 })
 		}
 		start := time.Now()
 		s.SendFor("other", "http://other.example/hook", "", []byte("n"), nil)
@@ -188,7 +190,27 @@ func TestSenderOwnerHasHalfTheWorkers(t *testing.T) {
 		}
 	}
 	if most := h.most.Load(); most != 2 {
-		t.Errorf("the owner had %d requests on their way at most, want 2 (half of 4 workers)", most)
+		t.Errorf("%d requests to webhooks that do not answer were on their way at most, want 2 (one per owner)", most)
+	}
+}
+
+// With more workers, an owner's share grows with them: an eighth.
+func TestSenderOwnerShareGrowsWithTheWorkers(t *testing.T) {
+	h := newHangingHosts(t)
+	s := NewSender(SenderConfig{AllowInsecure: true, Workers: 16})
+	h.route(s)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = s.Close(ctx)
+	}()
+	for i := range 4 {
+		s.SendFor("peer", "http://hang"+string(rune('a'+i))+".example/hook", "", []byte("n"), nil)
+	}
+	waitFor(t, "two requests of the owner", func() bool { return h.now.Load() == 2 })
+	time.Sleep(50 * time.Millisecond)
+	if n := h.now.Load(); n != 2 {
+		t.Errorf("%d requests of one owner on their way, want 2 (an eighth of 16 workers)", n)
 	}
 }
 

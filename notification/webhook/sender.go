@@ -128,11 +128,13 @@ type SenderStats struct {
 // notifications and fills its own share of the queue, and nothing else.
 //
 // Notifications given with SendFor belong to an owner, such as the client
-// of a VTN whose subscription they are for: an owner has at most half the
-// workers (at least one) with a request on its way, and at most half of
-// what may wait in all (no less than Queue). So the webhooks of one owner,
-// however many hosts they are on, slow or hanging, leave the other half of
-// the workers to the notifications of others. When what may wait is full
+// of a VTN whose subscription they are for: an owner has at most an eighth
+// of the workers (at least one) with a request on its way, and at most an
+// eighth of what may wait in all (no less than Queue). So the webhooks of
+// one owner, however many hosts they are on, slow or hanging, take one
+// worker of the default four: it takes as many owners as there are workers
+// to hold them all, and then a notification of another owner waits at
+// most for a request's Timeout. When what may wait is full
 // in all, a notification of an owner takes the place of the newest
 // notification of the owner with the most waiting, which is dropped, if
 // that owner has more waiting: owners with a backlog do not keep out
@@ -347,8 +349,10 @@ func NewSender(cfg SenderConfig) *Sender {
 		lanes: make(map[string]*lane), hosts: make(map[string]*host), owners: make(map[string]*account),
 		running: cfg.Workers, idle: make(chan struct{}),
 	}
-	s.perOwner = max(s.total/2, s.perHost)
-	s.ownerInFlight = max(cfg.Workers/2, 1)
+	// The share of one owner: an eighth of the workers and of what may
+	// wait (at least one worker, and no less than Queue).
+	s.perOwner = max(s.perHost, s.total/8)
+	s.ownerInFlight = max(1, cfg.Workers/8)
 	s.observe = ilane.New(cfg.ObservationQueue, s.logger)
 	s.dones = ilane.New(1, s.logger)
 	s.cond = sync.NewCond(&s.mu)
@@ -534,9 +538,9 @@ func (s *Sender) SendConfirmed(callbackURL, bearerToken string, body []byte, don
 
 // SendFor is SendConfirmed for a notification that belongs to owner, such
 // as the client whose subscription it is for; an empty owner is none.
-// done may be nil. The notifications of one owner have at most half the
-// workers with a request on their way, and take at most half of what may
-// wait in all (no less than Queue): see Sender.
+// done may be nil. The notifications of one owner have at most an eighth
+// of the workers (at least one) with a request on their way, and take at
+// most an eighth of what may wait in all (no less than Queue): see Sender.
 func (s *Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error)) {
 	d := &delivery{url: callbackURL, token: bearerToken, owner: owner, body: body, done: done}
 	name := hostOf(callbackURL)
