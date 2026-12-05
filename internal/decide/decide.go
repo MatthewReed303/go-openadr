@@ -161,10 +161,10 @@ const (
 func Call[T any](ctx context.Context, h *Hook, bound time.Duration, source string, f func(ctx context.Context) T) (v T, fail *guard.Failure, out Outcome) {
 	var zero T
 	cctx, cancel := context.WithTimeout(ctx, bound)
-	if ctx.Err() != nil || !h.adm.take(cctx, source) {
+	if Over(ctx) || !h.adm.take(cctx, source) {
 		cancel()
 		h.notCalled.Add(1)
-		if ctx.Err() != nil {
+		if Over(ctx) {
 			return zero, nil, Ended
 		}
 		return zero, nil, NotCalled
@@ -185,11 +185,15 @@ func Call[T any](ctx context.Context, h *Hook, bound time.Duration, source strin
 	}
 	h.abandoned.Add(1)
 	h.abandonedTotal.Add(1)
-	if ctx.Err() != nil {
+	if Over(ctx) {
 		return zero, nil, Ended
 	}
 	return zero, nil, TimedOut
 }
+
+// Over reports whether ctx has ended. A call that is not made, or given up
+// on, because its context ended has no Failure: it says Ended.
+func Over(ctx context.Context) bool { return ctx.Err() != nil }
 
 // atBound is called when a call's bound has passed, before the call is
 // abandoned, with the channel closed when it returns; the tests replace

@@ -180,7 +180,7 @@ func TestShutdownWithoutDeadlineIsBounded(t *testing.T) {
 		default:
 			t.Errorf("Shutdown(context.Background()) has not returned 1h (fake time) after it began, while OnNotification blocks")
 			g.open()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		g.open()

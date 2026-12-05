@@ -69,7 +69,7 @@ func TestKeySetWaitHasALibraryBound(t *testing.T) {
 			default:
 				t.Errorf("validation %d of an unknown key has not returned 2h (fake time) after the fetch began, while the transport ignores its context (%d requests in it)", i, h.in.Load())
 				h.open()
-				<-done
+				t.Log(<-done)
 			}
 		}
 		if n := h.calls.Load(); n != 1 {
@@ -145,7 +145,7 @@ func TestJWTClockIsBounded(t *testing.T) {
 		default:
 			t.Errorf("validation has not returned 1h (fake time) after it began, while JWTConfig.Now blocks")
 			open()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		if st := v.Stats(); st != (auth.JWTStats{AbandonedClockCalls: 1, AbandonedClockCallsTotal: 1}) {

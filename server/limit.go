@@ -51,6 +51,7 @@ func (s *Server) limited(w http.ResponseWriter, r *http.Request, id auth.Identit
 		return answer{ok, wait}
 	})
 	switch out {
+	case decide.Returned:
 	case decide.Failed:
 		// A Limiter that panics takes nothing.
 		classify(r, OutcomeLimited, fail)

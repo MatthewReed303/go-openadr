@@ -80,7 +80,7 @@ func TestPublisherCloseWithoutDeadlineIsBounded(t *testing.T) {
 		default:
 			t.Errorf("Close(context.Background()) has not returned 1h (fake time) after it began, while a Metrics callback blocks")
 			release()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		release()
@@ -154,7 +154,7 @@ func TestPublisherDialIsAbandonedAtItsBound(t *testing.T) {
 		default:
 			t.Errorf("Close(context.Background()) has not returned 1h (fake time) after it began, while a connection attempt blocks")
 			releaseDial()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		releaseDial()
@@ -192,7 +192,7 @@ func TestPublisherCloseWhileDialBlocks(t *testing.T) {
 		default:
 			t.Errorf("Close(ctx with a 200ms deadline) has not returned 1s later, while a connection attempt blocks")
 			releaseDial()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		releaseDial()
@@ -268,7 +268,7 @@ func TestSubscriberShutdownWithoutDeadlineIsBounded(t *testing.T) {
 		default:
 			t.Errorf("Shutdown(context.Background()) has not returned 1h (fake time) after it began, while Notify blocks")
 			release()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		release()
@@ -328,7 +328,7 @@ func TestSubscriberShutdownWhileDialBlocks(t *testing.T) {
 		default:
 			t.Errorf("Shutdown(context.Background()) has not returned 1h (fake time) after it began, while a connection attempt blocks")
 			releaseDial()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		releaseDial()

@@ -311,6 +311,7 @@ func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracke
 				t.outcome = OutcomeDecisionEnded
 			case DecisionTimedOut:
 				t.outcome = OutcomeDecisionTimedOut
+			case DecisionAllowed, DecisionRefused, DecisionFailed:
 			}
 		}
 	}

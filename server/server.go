@@ -658,6 +658,7 @@ func (s *Server) validate(r *http.Request, token string) (auth.Identity, error) 
 		return answer{id, err}
 	})
 	switch out {
+	case decide.Returned:
 	case decide.Failed:
 		return auth.Identity{}, fail
 	case decide.TimedOut, decide.NotCalled:

@@ -60,7 +60,7 @@ func TestTokenWaitHasALibraryBound(t *testing.T) {
 		default:
 			t.Errorf("1h (fake time) after a call whose token request's transport ignores its context, the call has not returned (%d requests in the transport)", h.in.Load())
 			h.open()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		if st := bl.TokenStats(); st != (client.TokenStats{AbandonedFetches: 1, AbandonedFetchesTotal: 1}) {

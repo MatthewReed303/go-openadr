@@ -490,6 +490,7 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, codec *wire.
 		return authorize(ctx, req)
 	})
 	switch out {
+	case decide.Returned:
 	case decide.Failed:
 		outcome(r, NotificationRefused, fail)
 		h.logger().Report(fail)

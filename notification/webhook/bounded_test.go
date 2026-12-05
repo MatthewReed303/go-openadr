@@ -95,7 +95,7 @@ func TestSenderCloseWithoutDeadlineIsBounded(t *testing.T) {
 		default:
 			t.Errorf("Close(context.Background()) has not returned 1h (fake time) after it began, while OnDelivered blocks")
 			close(m.release)
-			<-closed
+			t.Log(<-closed)
 			return
 		}
 		close(m.release)

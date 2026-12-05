@@ -42,7 +42,7 @@ func TestShutdownWithoutDeadlineIsBoundedWhileDialBlocks(t *testing.T) {
 		default:
 			t.Errorf("Shutdown(context.Background()) has not returned 1h (fake time) after it began, while Dial blocks")
 			close(release)
-			<-done
+			t.Log(<-done)
 			return
 		}
 		close(release)
@@ -94,7 +94,7 @@ func TestShutdownWithoutDeadlineIsBoundedWhileNotifyBlocks(t *testing.T) {
 		default:
 			t.Errorf("Shutdown(context.Background()) has not returned 1h (fake time) after it began, while Notify blocks")
 			release()
-			<-done
+			t.Log(<-done)
 			return
 		}
 		release()

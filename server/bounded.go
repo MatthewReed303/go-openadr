@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/otfabric/go-openadr/internal/decide"
 	"github.com/otfabric/go-openadr/internal/guard"
 )
 
@@ -142,7 +143,7 @@ func boundedCall[T any](s *Server, g *gate, owner string, ctx context.Context, c
 // does not return costs one goroutine, and is not replaced. The caller
 // counts it.
 func within[T any](s *Server, g *gate, owner string, ctx context.Context, callback string, f func() T) (v T, fail *guard.Failure, ok, refused bool) {
-	if ctx.Err() != nil || !g.admit(owner) {
+	if decide.Over(ctx) || !g.admit(owner) {
 		s.stats.refused.Add(1)
 		return v, nil, false, true
 	}
