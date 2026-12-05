@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net/http"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -97,9 +98,11 @@ func (s *Server) Stats() ServerStats {
 }
 
 // unavailable is the error of a write the VTN answers 503 because it could
-// not do it in time; detail tells the client why.
+// not do it in time, or 504 (status) when it may still take effect; detail
+// tells the client why.
 type unavailable struct {
 	detail string
+	status int
 }
 
 func (u *unavailable) Error() string { return "server: " + u.detail }
@@ -108,7 +111,9 @@ func (u *unavailable) Unwrap() error { return openadr.ErrUnavailable }
 var (
 	// errUncertain is the error of a write whose store calls did not
 	// return within StoreTimeout.
-	errUncertain error = &unavailable{detail: "the store did not answer in time; the write may still take effect"}
+	// It is answered 504, as a gateway that got no answer: a client must
+	// not take it for a refusal and repeat a create.
+	errUncertain error = &unavailable{detail: "the store did not answer in time; the write may still take effect", status: http.StatusGatewayTimeout}
 	// errReservationTimeout is the error of a write that waited
 	// WriteWait for another write of the same object.
 	errReservationTimeout error = &unavailable{detail: "another write of the same object did not end in time"}

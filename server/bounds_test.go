@@ -437,8 +437,8 @@ func TestUncertainWriteKeepsItsObjectReserved(t *testing.T) {
 	subscribeWebhook(t, vtn, "bl", "PROGRAM", "UPDATE", "https://example.com/hook")
 	g.armed.Store(true)
 
-	if r := answer(t, "an update whose store does not answer", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"slow"}`)); r.Code != 503 {
-		t.Fatalf("update: %d %s, want 503", r.Code, r.Body)
+	if r := answer(t, "an update whose store does not answer", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"slow"}`)); r.Code != 504 {
+		t.Fatalf("update: %d %s, want 504", r.Code, r.Body)
 	}
 	if st := statsOf(vtn); st.UncertainWrites != 1 || st.AbandonedCalls != 1 {
 		t.Errorf("UncertainWrites = %d, AbandonedCalls = %d, want 1, 1", st.UncertainWrites, st.AbandonedCalls)
@@ -482,8 +482,8 @@ func TestUncertainWriteThatFails(t *testing.T) {
 	subscribeWebhook(t, vtn, "bl", "PROGRAM", "UPDATE", "https://example.com/hook")
 	g.armed.Store(true)
 	programs.fail.Store(true)
-	if r := answer(t, "an update whose store does not answer", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"lost"}`)); r.Code != 503 {
-		t.Fatalf("update: %d %s, want 503", r.Code, r.Body)
+	if r := answer(t, "an update whose store does not answer", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"lost"}`)); r.Code != 504 {
+		t.Fatalf("update: %d %s, want 504", r.Code, r.Body)
 	}
 	programs.fail.Store(false)
 	// It waits for the uncertain update to end.

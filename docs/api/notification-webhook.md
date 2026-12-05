@@ -91,12 +91,12 @@ type Metrics interface {
 	// closed while it waited.
 	OnFailed(attempts int, duration time.Duration, err error)
 	// OnDropped is called when a notification is not even queued: the
-	// queue of its webhook is full.
+	// queue of its webhook, or of its owner, is full.
 	OnDropped()
 }
 ```
 
-Metrics receives a callback for what becomes of each notification given to a Sender: exactly one of the three. The callbacks run on the Sender's goroutines, or for OnDropped on the caller's, without a lock of the Sender held, and must not block. Implementations must be safe for concurrent use.
+Metrics receives a callback for what becomes of each notification given to a Sender: exactly one of the three. The callbacks run one at a time, in order, on a goroutine of the Sender's own that does nothing else, and never on a goroutine that delivers notifications: one that blocks holds up the callbacks after it, and no delivery. Up to ObservationQueue callbacks and log entries wait for that goroutine; past that they are dropped and counted (SenderStats.ObservationsDropped). Stats counts what happened whatever becomes of the callbacks.
 
 A callback that does not return normally is logged at error level, as "webhook: callback did not return normally" with the fields callback, value and stack, and the Sender goes on as if it had returned. So are the done function of SendConfirmed and the handler of the Logger, which loses that entry.
 
@@ -224,7 +224,11 @@ func (e *RefusedError) Unwrap() error
 type Sender struct {
 
 	// perHost and total bound the notifications that wait: for one
-	// webhook host, and for all of them.
+	// webhook host, and for all of them. perOwner bounds those of one
+	// owner, and ownerInFlight its requests on their way.
+
+	// observe runs the Metrics and the Logger's handler; dones runs done
+	// functions. Neither is ever waited for by a worker.
 
 	// signalled when there is work, or nothing left
 	// closed: no more notifications are accepted. stopping: Close ran out
@@ -232,17 +236,18 @@ type Sender struct {
 
 	// by callback URL
 	// by host name
+	// by owner, when not empty
 	// hosts with a lane ready and nothing on its way, in turn
 	// notifications not on their way
 	// notifications not finished
+	// completing counts the notifications finished whose done function
+	// has not returned yet: they still take their place in the queue, so
+	// that done functions that block cannot pile up without bound.
+
 	// running counts the goroutines of work; idle is closed when the last
 	// has ended (after Close).
 
-	// calls counts the workers that are in a callback: a Close that ran
-	// out of time waits for the others, and abandons these.
-
-	// workers are the goroutines of work, which Close waits for: a Close
-	// on one of them does not wait.
+	// workers are the goroutines of work, which Close waits for.
 
 	// stopped is cancelled when the workers have stopped after Close, or
 	// Close ran out of time, and ends the requests on their way.
@@ -251,6 +256,10 @@ type Sender struct {
 ```
 
 Sender delivers notifications to webhooks. Notifications for one callback URL are delivered in the order they were sent, one at a time. A webhook host has at most one request on its way and at most Queue notifications waiting, and a notification that waits for its next attempt holds no worker: a webhook that is slow, down or asks to wait delays its own notifications and fills its own share of the queue, and nothing else.
+
+Notifications given with SendFor belong to an owner, such as the client of a VTN whose subscription they are for: an owner has at most half the workers (at least one) with a request on its way, and at most half of what may wait in all (no less than Queue). So the webhooks of one owner, however many hosts they are on, slow or hanging, leave the other half of the workers to the notifications of others. When what may wait is full in all, a notification of an owner takes the place of the newest notification of the owner with the most waiting, which is dropped, if that owner has more waiting: owners with a backlog do not keep out those without one.
+
+The application's code that reports what became of a notification (the Metrics, the Logger's handler, the done function of SendConfirmed) never runs on a worker: see Metrics and SendConfirmed.
 
 Delivery is at least once while the Sender runs: a notification is sent again when the webhook did not confirm it, so a webhook may see one twice. It is not durable: what is queued when the process stops is lost, and so is a notification whose attempts are used up.
 
@@ -270,9 +279,9 @@ NewSender returns a running Sender.
 func (s *Sender) Close(ctx context.Context) error
 ```
 
-Close stops accepting notifications and waits until those that are queued have been delivered or given up on, or until ctx ends, whichever is first. When ctx ends first, the requests on their way are cancelled and what is still queued is given up on without being sent, and Close returns ctx.Err() once each worker has stopped or is in a callback of the application (the Metrics, a done function, the Logger's handler, the SenderConfig.HTTPClient). Close does not wait for such a callback: it is abandoned, and its worker, once it returns, gives up what is left (done and OnFailed are called for it, after Close has returned) and ends, without another request. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
+Close stops accepting notifications and waits until those that are queued have been delivered or given up on, and their done functions, Metrics callbacks and log entries have been made, or until ctx ends, whichever is first. When ctx ends first, the requests on their way are cancelled, what is still queued is given up on without being sent, the done functions of what is given up are still called (on the Sender's done goroutine, possibly after Close returned), callbacks of the Metrics and log entries still waiting are discarded and counted, a callback that is running is abandoned and counted (SenderStats.AbandonedCallbacks), and Close returns ctx.Err(). The workers never run the application's code other than a SenderConfig.HTTPClient, whose request is abandoned a second after its Timeout or at once when Close runs out of time, so Close does not wait for the application to give its workers back. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
 
-Close may also be called from the Metrics callbacks, the done function of SendConfirmed and the Logger's handler. On a goroutine of the Sender, which it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Sender goes on, once that callback has returned, until what is queued has been delivered or given up on, or until ctx ends, as it does for a Close on another goroutine. OnDropped, and a done function called before SendConfirmed returns, run on the goroutine that called SendConfirmed: a Close there waits.
+Close may also be called from the Metrics callbacks, the done function of SendConfirmed and the Logger's handler. There, on the goroutine whose calls it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Sender goes on until what is queued has been delivered or given up on, or until ctx ends, as it does for a Close on another goroutine. A done function called before SendConfirmed returns (the notification was not queued) runs on the goroutine that called SendConfirmed: a Close there waits.
 
 #### func (Sender) Send
 
@@ -288,7 +297,25 @@ Send queues a notification for a webhook and returns at once. bearerToken is sen
 func (s *Sender) SendConfirmed(callbackURL, bearerToken string, body []byte, done func(error))
 ```
 
-SendConfirmed is Send for a caller that wants to know what became of the notification. done is called exactly once, from another goroutine or, when the notification is not even queued, from this one: with nil when the webhook confirmed it, with a \*RefusedError when it will never take it, and otherwise with the reason it was given up on for now: its attempts are used up, the queue was full, the Sender was closed. A VTN uses it to keep a notification until it is delivered. done may call Close (see Close).
+SendConfirmed is Send for a caller that wants to know what became of the notification. done is called exactly once: with nil when the webhook confirmed it, with a \*RefusedError when it will never take it, and otherwise with the reason it was given up on for now: its attempts are used up, the queue was full, the Sender was closed. A VTN uses it to keep a notification until it is delivered.
+
+done is called on the caller's goroutine when the notification is not even queued, and otherwise on a goroutine of the Sender's own that calls the done functions one at a time, in the order the notifications finished, and never on a worker. A notification counts against the queue until its done function has returned, so done functions that block fill the queue (and the Sender then drops, as for a full queue) rather than holding up deliveries. done may call Close (see Close).
+
+#### func (Sender) SendFor
+
+```go
+func (s *Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
+```
+
+SendFor is SendConfirmed for a notification that belongs to owner, such as the client whose subscription it is for; an empty owner is none. done may be nil. The notifications of one owner have at most half the workers with a request on their way, and take at most half of what may wait in all (no less than Queue): see Sender.
+
+#### func (Sender) Stats
+
+```go
+func (s *Sender) Stats() SenderStats
+```
+
+Stats returns what the Sender counted.
 
 #### func (Sender) Verify
 
@@ -330,12 +357,40 @@ type SenderConfig struct {
 	// Workers is the number of deliveries that run at once, each to a
 	// host of its own; 4 when zero.
 	Workers int
-	// Logger receives failed and dropped deliveries. Nil disables logging.
+	// Logger receives failed and dropped deliveries, on the goroutine of
+	// the Metrics (see Metrics), never on a worker. Nil disables logging.
 	Logger *slog.Logger
 	// Metrics receives a callback for every notification; see Metrics. Nil
 	// disables them.
 	Metrics Metrics
+	// ObservationQueue is how many callbacks of the Metrics and log
+	// entries may wait for the goroutine that makes them; 256 when zero.
+	// Past that they are dropped and counted.
+	ObservationQueue int
 }
 ```
 
 SenderConfig configures a Sender. The zero value is a Sender for production use: https only, public addresses only.
+
+### type SenderStats
+
+```go
+type SenderStats struct {
+	// Delivered, Failed and Dropped count the notifications that went as
+	// OnDelivered, OnFailed and OnDropped say.
+	Delivered, Failed, Dropped uint64
+	// AbandonedRequests counts requests of a SenderConfig.HTTPClient that
+	// had not returned a second after their Timeout: the attempt failed,
+	// and the request's goroutine was left to end by itself.
+	AbandonedRequests uint64
+	// ObservationsDropped counts callbacks of the Metrics and log entries
+	// not made because ObservationQueue were waiting; ObservationsDiscarded
+	// those still waiting when Close ran out of time.
+	ObservationsDropped, ObservationsDiscarded uint64
+	// AbandonedCallbacks is the number of callbacks (Metrics, Logger's
+	// handler, done functions) still running that Close did not wait for.
+	AbandonedCallbacks uint64
+}
+```
+
+SenderStats counts what a Sender did. The counts are the Sender's own: they do not depend on the Metrics or the Logger.

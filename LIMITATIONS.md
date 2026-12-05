@@ -41,19 +41,76 @@ in [INTEROP.md](INTEROP.md), the security consequences in
 - `timeline.ReadCSV` stops after about a million rows, and bounds neither
   the length of a line nor the size of its input: wrap an input that is not
   trusted in an `io.LimitReader`.
-- The Metrics, the done function of `SendConfirmed` and the Logger's
-  handler run synchronously on the `webhook.Sender`'s workers (4 by
-  default) and on the `mqtt.Publisher`'s one publishing goroutine: one that
-  blocks holds that worker, or every MQTT publish. `Close(ctx)` returns
-  when ctx ends and abandons such a callback; it does not end it.
-- A store call that does not return holds the goroutine of its request and
-  what that write reserved (the object, the ven of a resource, the quota
-  of a client) until it returns. A write that needs one of those waits as
-  long as its request's context lets it; `net/http` gives a request no
-  deadline of its own, so bound it with `http.Server`'s timeouts or a
-  deadline in middleware. Without a `storage.Conditional` collection, a
-  write whose context ended in the store with its outcome unknown can
-  still be applied by the store after a later write.
+- The Metrics and the Logger's handler of `webhook.Sender`,
+  `mqtt.Publisher`, the MQTT and WebSocket `Subscriber`s and
+  `discovery.Advertiser`, and the log entries of the VTN's outbox, are
+  made after the event, on a goroutine of the component's own, one at a
+  time. At most 256 wait (`SenderConfig.ObservationQueue` for the webhook
+  sender, 64 for the advertiser); past that they are dropped, and only the
+  component's `Stats` counts them. A program that needs every count reads
+  `Stats`, not the callbacks. One that blocks holds up those after it; it
+  is not ended, and `Close` abandons it.
+- The done functions of `webhook.Sender.SendConfirmed` and `SendFor` run
+  one at a time: one that blocks delays the others, though no delivery,
+  and keeps its notification counted against the queue, so that the
+  Sender drops once the queue is full.
+- The webhook sender keeps owners apart by the owner it is given: the VTN
+  passes the client ID of the subscription. When as many clients as there
+  are `Workers` each have webhooks that do not answer, every worker can be
+  in a request to one of them for up to `Timeout` (10 seconds) per
+  attempt, and a notification of another client waits up to that long for
+  a worker; none is lost for it. More `Workers` or a shorter `Timeout`
+  shorten that wait.
+- A `SenderConfig.HTTPClient` whose request does not end with its context
+  is abandoned a second after the request's `Timeout`, or at once when
+  `Close(ctx)` runs out of time, and keeps its goroutine until it returns.
+- The `Notify` of the MQTT and WebSocket `Subscriber`s is fed from a queue
+  of `SubscriberConfig.Queue` (256). A notification that arrives while it
+  is full is dropped; an MQTT one has already been acknowledged to the
+  broker then, which does not send it again, and so is one still queued
+  when `Close` begins, which is discarded. The WebSocket `Metrics` has no
+  `OnDropped`: those drops are in `Stats` and the log only.
+- A write's store calls run on a goroutine of their own. One that has not
+  returned within `server.Config.StoreTimeout` (10 seconds) is answered
+  504, and the write may still be applied; until the store returns, the
+  object, the ven of a resource or the quota of a client that the write
+  reserved stays reserved, and every other write of it is answered 503
+  after `WriteWait` (5 seconds). A store call that never returns holds
+  them, and its goroutine, for good. A client of this module does not
+  repeat a create answered so unless `Config.RetryCreates` is set, which
+  can then make a second event, report or subscription (a program, VEN or
+  resource of the same name is answered 409). Without a `storage.Conditional` collection, a write whose
+  outcome the VTN did not learn can still be applied by the store after a
+  later write.
+- The notifications of an object are handed over in the order of its
+  writes, by the write that finds the oldest of them ready. A `Send`,
+  `Publish` or `OnNotification` that is slow holds up the answer of that
+  write, which may be an earlier write of the same object, and the
+  notifications of the object after it; not other objects. The
+  notifications of an uncertain write are prepared and handed over on the
+  goroutine of its store call. With an `Outbox`, `Config.Now` gives the
+  time of each record while notifications are prepared, within
+  `NotificationTimeout`: a notification whose clock has not answered by
+  then is sent once, unrecorded.
+- With an `Outbox`, the outbox calls the `Outbox` and the `Store` with a
+  context that ends after `StoreTimeout`: one that does not honour its
+  context holds up the deliveries of every callback URL until it returns,
+  and `Shutdown` leaves it running (counted). It calls `SendConfirmed` or
+  `SendFor` of `Config.Webhooks` on its own goroutine and waits for it:
+  `webhook.Sender` returns at once; a sender of the application's that
+  blocks holds up the outbox. A write served while `Shutdown` runs may not
+  record its notifications.
+- `ServerStats.AbandonedCalls` counts calls given up, not those still
+  running; `ShutdownAbandoned` counts per `Shutdown` or `Close` that ran
+  out of time, so two of them count what they left twice.
+- A `client.VEN` or `client.BL` has no `Close`. A token request that the
+  calls waiting for it gave up on runs on for up to 30 seconds, a bound
+  that cannot be configured (the `http.Client`'s `Timeout` ends it sooner
+  when shorter), with its goroutine and connection.
+- `discovery.Advertiser` keeps at most 64 log entries waiting, and its
+  `Close` waits at most 5 seconds for them; neither can be configured. A
+  `Close` from the Logger's handler while another goroutine's `Close` waits
+  for the handler waits for that one, up to its 5 seconds.
 - `client.Each` stops at a VTN that returns the same full page again, which
   means it ignores `skip`. A VTN that keeps returning full pages of new
   objects is not told apart from a long result: end it with the context or

@@ -6,9 +6,10 @@ here too, because they are what the logs and metrics are most often read
 for. Signatures are in [API.md](API.md), the errors in [ERRORS.md](ERRORS.md);
 [examples/observability](examples/observability/main.go) runs all of it.
 
-Everything here is off by default and costs nothing when off: a client or a
-VTN that is given no logger, no metrics and no retry policy behaves as it
-did before they existed.
+Everything here but the [counters](#counters) is off by default and costs
+nothing when off: a client or a VTN that is given no logger, no metrics and
+no retry policy behaves as it did before they existed. The counters are
+kept always, as a few atomic integers.
 
 ## Logging (silent by default)
 
@@ -19,11 +20,11 @@ to standard error.
 | Who | Configuration | Debug | Info | Warn | Error |
 |---|---|---|---|---|---|
 | Client | `client.Config.Logger` | every call: operation, duration, error | a token renewed because the VTN refused the old one | every retry: operation, attempt, wait, error | a callback that did not return normally |
-| VTN | `server.Config.Logger` | every request: operation, status, duration | | with an `Outbox`: a recorded notification given up (too old, its subscription gone or no longer naming its callback URL, refused for good), the notifications recorded for the subscriptions of a client at their limit (once, until one is recorded again) | a failure answered with 500: method, path, error; a notification that could not be decided; a callback that did not return normally |
-| Webhook sender | `webhook.SenderConfig.Logger` | | | a notification dropped or not delivered | a callback that did not return normally |
+| VTN | `server.Config.Logger` | every request: operation, status, duration | | with an `Outbox`: a recorded notification given up (too old, its subscription gone or no longer naming its callback URL, refused for good), the notifications recorded for the subscriptions of a client at their limit (once, until one is recorded again), a notification not recorded within `StoreTimeout` (sent only if it is recorded later) or not recorded at all (sent once, unrecorded), the recorded notifications that could not be read | a failure answered with 500: method, path, error; a notification that could not be decided, or whose reads of the store failed or did not return within `NotificationTimeout` (`openadr: notification failed`); a callback that did not return normally |
+| Webhook sender | `webhook.SenderConfig.Logger` | | | a notification dropped (its host's, its owner's or the whole queue full, or its place taken by another owner's) or not delivered | a callback that did not return normally |
 | Webhook handler | `webhook.Handler.Logger` | | | a request refused (below) | a notification answered 500 (below); a `Notify` that did not return normally |
-| MQTT publisher, subscriber | `mqtt.PublisherConfig.Logger`, `mqtt.SubscriberConfig.Logger` | | | broker unreachable, connection lost, notification dropped, a notification MQTT cannot carry (dropped), a message that is not a notification (topic and error cut to 256 bytes) | a callback that did not return normally |
-| WebSocket subscriber | `websocket.SubscriberConfig.Logger` | | | VTN unreachable, connection lost | a callback that did not return normally |
+| MQTT publisher, subscriber | `mqtt.PublisherConfig.Logger`, `mqtt.SubscriberConfig.Logger` | | | broker unreachable, connection lost, notification dropped (the publisher's queue, or the subscriber's queue for `Notify`, full), a notification MQTT cannot carry (dropped), a message that is not a notification (topic and error cut to 256 bytes) | a callback that did not return normally |
+| WebSocket subscriber | `websocket.SubscriberConfig.Logger` | | | VTN unreachable, connection lost, notification dropped (the queue for `Notify` full) | a callback that did not return normally |
 | Advertiser | `discovery.Advertisement.Logger` | | | a packet that could not be sent or received | a handler of the Logger that did not return normally |
 
 ```go
@@ -41,6 +42,19 @@ an error names its path, as the error itself does.
 
 The context of a call is passed to the logger (`DebugContext`, ...), so a
 handler that reads trace IDs from the context sees them.
+
+**Where entries are written.** The client, the VTN for a request and
+`webhook.Handler` write an entry on the goroutine of the call or request
+it is about. The webhook sender, the MQTT publisher and subscriber, the
+WebSocket subscriber, the advertiser and the VTN's outbox hand their
+entries to a goroutine of the component's own, which writes them one at a
+time, in order, after the event: a handler that blocks holds up the
+entries after it, and no delivery, publish, connection or answer. At most
+256 entries and Metrics callbacks wait for that goroutine
+(`webhook.SenderConfig.ObservationQueue`; 64 entries for the advertiser);
+past that they are dropped, and counted in `Stats` (see
+[Counters](#counters)). A test or a program that reads the log right after
+an event waits for its entry.
 
 ### The webhook handler
 
@@ -68,10 +82,16 @@ module has no metrics library of its own and depends on none: an
 implementation is a few lines that feed whatever the program uses, a
 Prometheus counter and histogram, OpenTelemetry instruments, `expvar`.
 
-The callbacks run on the path of the call or request, without a lock of the
-module held: one that is slow holds up the call it is made for, and no other.
-They must not block: count, observe, return. They are called from many
-goroutines.
+The callbacks of a client and of a VTN run on the path of the call or
+request, without a lock of the module held: one that is slow holds up the
+call it is made for, and no other. Those of the deliveries (the webhook
+sender, the MQTT publisher and subscriber, the WebSocket subscriber) are
+handed to a goroutine of the component's own, as its log entries are, and
+made after the event, one at a time and in order: one that is slow holds
+up the callbacks after it, and those that do not fit in the queue are
+dropped and counted. The one exception is `OnReceived` of a subscriber,
+which runs just before `Notify`, on its goroutine. None of them may block:
+count, observe, return. They are called from many goroutines.
 
 ### A client's calls
 
@@ -123,7 +143,7 @@ The same value may implement two extensions:
 
 | Interface | Callback | When |
 |---|---|---|
-| `server.NotificationMetrics` | `OnNotification(mechanism, object, operation)` | a notification is handed to a mechanism: `WEBHOOK`, `MQTT` or `WEBSOCKET`; once per webhook request, per message to the broker, per WebSocket |
+| `server.NotificationMetrics` | `OnNotification(mechanism, object, operation)` | a notification is handed to a mechanism: `WEBHOOK`, `MQTT` or `WEBSOCKET`; once per webhook request, per message to the broker, per WebSocket. The notifications of an object are handed over in the order of its writes, so this may be called on the goroutine of another write of the same object, after the write it is for was answered |
 | `server.SocketMetrics` | `OnSocketOpened()`, `OnSocketClosed(reason)` | a client's WebSocket opens, and ends: `closed` (by the client, or lost), `slow` (its queue was full), `shutdown` |
 
 `OnNotification` says what the VTN *decided* to send. What became of it is
@@ -135,8 +155,8 @@ for the sender to say:
 |---|---|---|
 | Webhook sender | `webhook.SenderConfig.Metrics` | `OnDelivered(attempts, duration)`, `OnFailed(attempts, duration, err)`, `OnDropped()`: every notification ends in exactly one |
 | MQTT publisher | `mqtt.PublisherConfig.Metrics` | `OnPublished()`, `OnDropped()` (a full queue, or a notification MQTT cannot carry: a topic with a wildcard or NUL, a topic or body too long), `OnConnected()`, `OnDisconnected(err)`; `OnLateAck()` with `mqtt.LateAckMetrics` |
-| MQTT subscriber | `mqtt.SubscriberConfig.Metrics` | `OnReceived()`, `OnConnected()`, `OnDisconnected(err)`; `OnLateAck()` with `mqtt.LateAckMetrics` |
-| WebSocket subscriber | `websocket.SubscriberConfig.Metrics` | `OnReceived()`, `OnConnected()`, `OnDisconnected(err)` |
+| MQTT subscriber | `mqtt.SubscriberConfig.Metrics` | `OnReceived()`, `OnDropped()` (the queue for `Notify` full), `OnConnected()`, `OnDisconnected(err)`; `OnLateAck()` with `mqtt.LateAckMetrics` |
+| WebSocket subscriber | `websocket.SubscriberConfig.Metrics` | `OnReceived()`, `OnConnected()`, `OnDisconnected(err)`; a notification dropped for a full queue is counted in `Stats().Dropped` and logged |
 
 A `Metrics` of the MQTT publisher or subscriber that also implements
 `mqtt.LateAckMetrics` is told by `OnLateAck()` of every acknowledgement
@@ -145,14 +165,45 @@ answer to a publish or a subscription that was given up on (its 30 seconds
 ran out, or `Close` gave it up), which came after all, or one that answers
 nothing. It is dropped and completes no other request. A few after a
 timeout are expected; a steady count is a broker that answers late or
-answers what was not asked. It runs on the goroutine that reads the
-connection and, like the other callbacks, must not block.
+answers what was not asked. It is handed over like the other callbacks, not
+made on the goroutine that reads the connection, and must not block either.
 
 The ones to alert on: `OnDropped` anywhere (a queue was full: a webhook or
-the broker has been away too long, and notifications are being lost; for
-the webhook sender the queue is that of the webhook's host),
-`OnFailed` of the webhook sender, `slow` WebSockets, and a subscriber whose
-`OnDisconnected` keeps coming without an `OnConnected` between.
+the broker has been away too long, or a subscriber's `Notify` has fallen
+behind, and notifications are being lost; for the webhook sender the queue
+is that of the webhook's host or of its owner),
+`OnFailed` of the webhook sender, `slow` WebSockets, a subscriber whose
+`OnDisconnected` keeps coming without an `OnConnected` between, and any of
+the counters below that grows.
+
+## Counters
+
+What a component gave up waiting for, dropped or discarded is counted by
+the component itself, whether or not it has a `Metrics` or a `Logger`, and
+read with its `Stats` method. The counts start at zero when the component
+is made and only grow, but for `AbandonedCallbacks` and
+`AbandonedLogCalls`: those are the callbacks that a `Close` stopped
+waiting for and that are still running, and go back to zero when they
+return. `Stats` is up to date when the call that counted returns; the
+Metrics callbacks that report the same events come after it, and may be
+dropped.
+
+| Who | Method | Counters |
+|---|---|---|
+| VTN | `(*server.Server).Stats()`, `server.ServerStats` | `AbandonedCalls`: calls of the application's code it stopped waiting for (the store calls of a write after `StoreTimeout`, the reads and `Authorizer` decisions that prepare notifications after `NotificationTimeout`, the outbox's `Outbox`, `Store` and `Now`); `UncertainWrites`: writes answered 504 whose store had not answered; `ReservationTimeouts`, `ReservationsRefused`: writes answered 503 after `WriteWait`, or at once with 16 waiting for the same object; `NotificationsUndecided`; `ObservationsDropped`, `ObservationsDiscarded`: log entries of the outbox; `ShutdownAbandoned`: what a `Shutdown` or `Close` left running |
+| Webhook sender | `(*webhook.Sender).Stats()`, `webhook.SenderStats` | `Delivered`, `Failed`, `Dropped`; `AbandonedRequests`: requests of a `SenderConfig.HTTPClient` given up a second after their `Timeout`; `ObservationsDropped`, `ObservationsDiscarded`; `AbandonedCallbacks` |
+| MQTT publisher | `(*mqtt.Publisher).Stats()`, `mqtt.PublisherStats` | `Published`, `Dropped`, `Discarded` (given up by `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks` |
+| MQTT subscriber | `(*mqtt.Subscriber).Stats()`, `mqtt.SubscriberStats` | `Received`, `Delivered` (handed to `Notify`), `Dropped`, `Discarded` (received and not handed to `Notify` before `Close`), `LateAcks`, `ObservationsDropped`, `ObservationsDiscarded`, `AbandonedCallbacks` |
+| WebSocket subscriber | `(*websocket.Subscriber).Stats()`, `websocket.Stats` | as the MQTT subscriber, without `LateAcks` |
+| Advertiser | `(*discovery.Advertiser).Stats()`, `discovery.AdvertiserStats` | `SendFailures`, `ReceiveFailures`, `LogEntriesDropped`, `LogEntriesDiscarded`, `AbandonedLogCalls` |
+
+`ObservationsDropped` (and `LogEntriesDropped`) are Metrics callbacks and
+log entries that did not fit in the queue of the goroutine that makes them;
+`ObservationsDiscarded` those still waiting when `Close` ran out of time;
+`AbandonedCallbacks` a callback, done function or `Notify` still running
+then (at most one per goroutine that makes them). A growing
+`ObservationsDropped` means a Metrics or a log handler slower than what it
+reports on; the callbacks then undercount, the other counters do not.
 
 ## Security-relevant facts
 
@@ -161,7 +212,10 @@ as a log line, by four callbacks. Each is off unless set, costs nothing then
 (`TestServeHTTPAllocationBudgetUnset` holds a request to the allocations of
 v0.9.1), runs on a goroutine of its own while the caller waits, and cannot
 change an outcome: one that does not return normally is logged as below and
-the answer stands.
+the answer stands. A decision about a notification that has not come within
+`server.Config.NotificationTimeout` refuses it: it is counted
+(`ServerStats.NotificationsUndecided`), and reported to `OnAuthorization`
+as `ended` if it comes later.
 
 | Callback | Value | Stage | Key |
 |---|---|---|---|
@@ -184,17 +238,19 @@ called.
 
 ## Callbacks that do not return normally
 
-Application code that the module calls and that does not return normally
-(a callback such as `Notify` or `Dial`, a metrics hook, the handler of a
-logger, and, on the goroutines of a VTN, `Verify` of its `WebhookSender` and,
-with an `Outbox`, the outbox, the store, `SendConfirmed` and `Config.Now`)
-is stopped where it was called. Once the module has released its locks, the
-logger of the component writes, at error level:
+Application code that the module calls and that does not return normally (a
+callback such as `Notify` or `Dial`, a metrics hook, the handler of a
+logger, a `SenderConfig.HTTPClient`, and, on the goroutines of a VTN,
+`Verify` of its `WebhookSender`, the store calls of a write that was
+answered before they returned, the reads and decisions that prepare
+notifications and, with an `Outbox`, the outbox, the store, `SendConfirmed`
+and `Config.Now`) is stopped where it was called. Once the module has
+released its locks, the logger of the component writes, at error level:
 
 | Field | Value |
 |---|---|
 | message | `<prefix>: callback did not return normally`; the prefix is `openadr` for the client and the VTN, `webhook`, `mqtt`, `websocket` or `discovery` |
-| `callback` | what was called: `Notify`, `Dial`, `Metrics.OnReceived`, `SendConfirmed done`, `WebhookSender.Verify`, `Outbox.Deliveries`, `Logger`, ... |
+| `callback` | what was called: `Notify`, `Dial`, `Metrics.OnReceived`, `SendConfirmed done`, `SenderConfig.HTTPClient`, `WebhookSender.Verify`, `Config.Authorizer`, `Store`, `Outbox.Deliveries`, `Config.Now`, `Logger`, ... |
 | `value` | what it ended with |
 | `stack` | the stack of the goroutine where it ended |
 
@@ -242,7 +298,7 @@ cannot widen it:
 | The connection could not be made | retried | retried: nothing was sent |
 | 429, 503 | retried | retried: refused before anything was done |
 | The connection was lost, or timed out ¹ | retried | **not** retried ² |
-| 502, 504 | retried | **not** retried ² |
+| 502, 504 | retried | **not** retried ² ³ |
 | A token could not be had (the token endpoint failed the same way) | retried | retried: nothing was sent |
 | 400, 401 after a fresh token, 403, 404, 409, 500, 501 | never | never |
 | The context was cancelled | never | never |
@@ -257,6 +313,11 @@ retry these too, for a caller that takes that on: where names are unique
 `openadr.ErrConflict`, which then means "your first attempt arrived".
 Events, reports and subscriptions have no such guard, and a retried create
 of one can leave two.
+
+³ This module's VTN answers 504 to a write whose store did not answer
+within `server.Config.StoreTimeout`, with the detail `the store did not
+answer in time; the write may still take effect`: it may have been applied,
+and a create is not repeated after it.
 
 **`Retry-After`.** When the VTN, or a gateway before it, says how long to
 wait, the client waits at least that long, whatever the policy computed,

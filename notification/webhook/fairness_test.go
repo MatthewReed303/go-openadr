@@ -470,3 +470,34 @@ func TestSenderHTTPClientThatPanics(t *testing.T) {
 	}
 	h.WaitFailures(t, "SenderConfig.HTTPClient", 1)
 }
+
+// When Close runs out of time, a request of an HTTPClient that does not
+// end with its context is abandoned at once, not after the grace period.
+func TestSenderCloseAbandonsAStuckRequestAtOnce(t *testing.T) {
+	grace := abandonGrace
+	abandonGrace = time.Hour
+	defer func() { abandonGrace = grace }()
+	release := make(chan struct{})
+	defer close(release)
+	entered := make(chan struct{})
+	client := &http.Client{Transport: stuckTransport(func(*http.Request) (*http.Response, error) {
+		close(entered)
+		<-release
+		return nil, errors.New("released")
+	})}
+	s := NewSender(SenderConfig{AllowInsecure: true, HTTPClient: client, Timeout: time.Hour})
+	s.Send("http://stuck.example/hook", "", []byte("n"))
+	within(t, "the request", entered)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := s.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close: %v, want the context's error", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Close took %v", d)
+	}
+	if n := s.Stats().AbandonedRequests; n != 1 {
+		t.Errorf("AbandonedRequests = %d, want 1", n)
+	}
+}

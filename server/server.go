@@ -169,7 +169,7 @@ type Config struct {
 	// seconds when zero or less. See ServerStats.
 	WriteWait time.Duration
 	// StoreTimeout bounds the store calls of a write: one whose store has
-	// not returned by then is answered 503, and may still take effect. It
+	// not returned by then is answered 504, and may still take effect. It
 	// keeps the object reserved until the store returns, and when it
 	// succeeds its notifications are sent then, in order. It also bounds
 	// each call of the Store and the Outbox that the VTN makes on a
@@ -745,8 +745,13 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	)
 	switch {
 	case errors.As(err, &busy):
-		// The VTN could not do it in time; the client may try again.
-		s.problem(w, r, http.StatusServiceUnavailable, busy.detail)
+		// The VTN could not do it in time: 503, the client may try again;
+		// or it may still take effect: 504.
+		status := http.StatusServiceUnavailable
+		if busy.status != 0 {
+			status = busy.status
+		}
+		s.problem(w, r, status, busy.detail)
 	case errors.As(err, &media):
 		s.problem(w, r, http.StatusUnsupportedMediaType, string(media))
 	case errors.As(err, &invalid):

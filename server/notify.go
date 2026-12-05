@@ -237,8 +237,9 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 			case s.webhooks != nil:
 				owner, subscriptionID, url, token := rec.ClientID, rec.ID, oo.CallbackURL, oo.BearerToken
 				if s.outbox != nil {
-					// The delivery's ID and time are the write's.
-					meta, merr := s.created()
+					// The delivery's ID and time are the write's; the
+					// clock is read within the bound of the preparation.
+					meta, merr := read(p, "Config.Now", func(context.Context) (openadr.Metadata, error) { return s.created() })
 					p.work = append(p.work, func() {
 						// Counted before it is handed over: a receiver
 						// is never ahead of the metrics.

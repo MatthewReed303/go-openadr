@@ -425,3 +425,52 @@ func TestShutdownWhileAWebSocketEnds(t *testing.T) {
 		t.Errorf("Shutdown once the report returned = %v", err)
 	}
 }
+
+// C1, C7: with an Outbox, the clock that dates a notification's delivery
+// is read within the bound of the preparation; one that does not answer
+// in time is given up and counted, the write is answered, and the
+// notification is sent once, unrecorded.
+func TestNotificationClockIsBounded(t *testing.T) {
+	mem := storage.NewMemory()
+	sender := &recordingHooks{}
+	stuck := make(chan struct{})
+	t.Cleanup(sync.OnceFunc(func() { close(stuck) }))
+	var armed atomic.Bool
+	vtn := newBoundedVTN(t, bounded(server.Config{Store: mem, Outbox: mem, Webhooks: sender, RedeliverEvery: time.Hour,
+		Now: func() time.Time {
+			if calledWithin("server.(*prep).subscribers.") && armed.CompareAndSwap(true, false) {
+				<-stuck
+			}
+			return time.Now()
+		}}, 0, 0, 300*time.Millisecond))
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "CREATE", "https://example.com/hook")
+	armed.Store(true)
+	start := time.Now()
+	created(t, vtn, "/programs", `{"programName":"p"}`)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the write took %v", d)
+	}
+	eventually(t, "the notification sent", func() bool { return len(sender.sent()) == 1 })
+	if n := statsOf(vtn).AbandonedCalls; n != 1 {
+		t.Errorf("AbandonedCalls = %d, want 1", n)
+	}
+	if n := pending(t, mem); n != 0 {
+		t.Errorf("%d recorded, want the notification sent unrecorded", n)
+	}
+}
+
+// calledWithin reports whether a function whose name starts with prefix,
+// such as the closures of a method, is on the stack.
+func calledWithin(prefix string) bool {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.Contains(f.Function, prefix) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}

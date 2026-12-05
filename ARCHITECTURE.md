@@ -162,7 +162,21 @@ After a write has succeeded, the server works out who is to be told
 same visibility rules as a search by that client would meet, with the
 subscription's targets in the place of the search's. It does this in the
 request, so that what is decided reflects the state the write left; the
-delivery itself is handed to a `WebhookSender` and never waits.
+reads of the store and the decisions of the `Authorizer` it needs are each
+made on a goroutine of their own, all within `Config.NotificationTimeout`,
+so that a store or an `Authorizer` that does not answer costs those
+notifications and not the request. The delivery itself is handed to a
+`WebhookSender` and never waits.
+
+The notifications of an object are handed over in the order of its writes
+(`server/order.go`). A write takes a ticket of its object while it holds
+the object's reservation, and hands the ticket in with its notifications
+once they are prepared; whichever write finds the oldest ticket of the
+object ready hands over what is ready, oldest first. A later write never
+waits for the preparation of an earlier one: it hands its ticket in and is
+answered, and the earlier write hands over both. A write whose store calls
+did not return within `Config.StoreTimeout` (`server/bounds.go`) keeps its
+reservation and its ticket until they do, and is notified, or not, then.
 
 A notification is decided without a request and its token, so the store
 keeps with each subscription whether its client was Business Logic
@@ -176,7 +190,9 @@ a worker, so that a webhook that is slow, down or asks to wait holds up
 only its own notifications. It also owns the rules for URLs that
 clients choose, because they have to hold for the verification request and
 for every delivery alike. The server sees an interface with two methods and
-does not import the package.
+does not import the package; a sender that also has `SendFor` is given the
+client ID of each subscription with its notifications, and the Sender
+keeps each such owner to half of its workers and of what may wait.
 
 The same package has the receiving side, `Handler`, so that both ends of
 the webhook binding are tested against each other in one place.
@@ -201,7 +217,7 @@ the subscriber has open (`server/websocket.go`). Each connection has a
 bounded queue and one goroutine that writes; a connection that does not
 keep up is closed, not waited for, so that one slow client costs nobody
 else anything. The server owns these connections, which is the one piece
-of state it has and the reason it has a `Close`.
+of state it has and the reason it has a `Shutdown`.
 
 On the client side the stream is opened by the client itself
 (`client.NotificationStream`), because that is where the HTTP client, the
@@ -257,6 +273,12 @@ nothing with either when they are nil. There is no global logger, no
 registry and no metrics library: an implementation of the interface is the
 adapter to whatever the program uses. Operations are named by route
 (`GET /programs/{id}`), on both sides the same, so that they can be labels.
+A component whose goroutines deliver, publish, read a connection or answer
+queries does not make its callbacks and log entries there: it hands them
+to `internal/lane`, a bounded queue with a goroutine of its own, and counts
+what does not fit, so that a slow handler holds up other callbacks and not
+the protocol. What it drops, discards or gives up waiting for is counted by
+a `Stats` method that needs neither a logger nor metrics.
 
 On the client, a call goes through one place (`core.call`): it is where a
 call is counted, logged and retried, and so a call is one unit to all
@@ -268,6 +290,10 @@ of the handler is not the end of the request: a WebSocket.
 is a property of HTTP and of the operation, and the client decides it: a
 policy can never make it repeat a create whose fate it does not know. *How
 often and how long to wait* is the policy's, an interface of one method.
+The client takes a 503 as refused before anything was done. This module's
+VTN answers a write whose store did not answer in time, which may still
+take effect, with 504, as a gateway that got no answer, so that a create is
+not repeated after it.
 The default policy does not retry, so that a program that wants its own
 loop around the client is not surprised by a second one inside.
 
@@ -304,7 +330,11 @@ oldest first, and the next when that one is confirmed; what was given up on
 for now waits for the next round (`RedeliverEvery`) and holds back what
 came after it for the same URL, so that the order survives failures and
 restarts. The sender stays what it was, a queue with retries in memory; it
-only tells the outbox what became of each delivery (`SendConfirmed`).
+only tells the outbox what became of each delivery (`SendConfirmed`), and
+the done function it calls only hands that to the outbox: everything the
+outbox does, its calls of the store, its clock and its log entries
+included, runs on one goroutine of its own, so that none of it runs on the
+sender's goroutines.
 The outbox counts what the subscriptions of each client have recorded, in
 memory, and records nothing past `Limits.Deliveries` and `DeliveryBytes`;
 the count is set right against `Deliveries` on each round, so that what a

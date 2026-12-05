@@ -1049,6 +1049,11 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 		bound, stop := context.WithCancel(context.WithoutCancel(ctx))
 		defer stop()
 		timer := context.AfterFunc(ctx, func() {
+			if s.stopped.Err() != nil {
+				// Close ran out of time: at once.
+				stop()
+				return
+			}
 			t := time.AfterFunc(abandonGrace, stop)
 			context.AfterFunc(bound, func() { t.Stop() })
 		})

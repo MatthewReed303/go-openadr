@@ -21,7 +21,8 @@ WebSocket notifications are not part of OpenADR 3.1.0. They are an extension of 
 
 ```go
 type Metrics interface {
-	// OnConnected is called when the WebSocket is open.
+	// OnConnected is called when the WebSocket is open; Ready waits for
+	// it.
 	OnConnected()
 	// OnDisconnected is called when it has ended, with the reason.
 	OnDisconnected(err error)
@@ -32,19 +33,55 @@ type Metrics interface {
 }
 ```
 
-Metrics receives a callback for what a Subscriber does. The callbacks run on the Subscriber's goroutine and must not block. They run without a lock of the Subscriber held, but OnReceived, which runs as Notify does: a Close on another goroutine waits for it. A callback that does not return normally is logged as Notify is, and the Subscriber goes on as if it had returned. So is the handler of the Logger, which loses that entry.
+Metrics receives a callback for what a Subscriber does. The callbacks never run on the goroutine that reads the connection. OnReceived runs on the goroutine that calls Notify, just before it. The others are handed to a goroutine of their own, one at a time and in order, and nothing waits for them: up to 256 may wait, and those that come while 256 do are not made, and are counted (ObservationsDropped of Stats). So it is for the entries of the Logger. A callback that blocks holds up the callbacks and entries after it, and nothing else; it should still return soon. A callback that does not return normally is logged as Notify is, and the Subscriber goes on as if it had returned. So is the handler of the Logger, which loses that entry.
+
+### type Stats
+
+```go
+type Stats struct {
+	// Received counts the notifications received from the VTN.
+	Received uint64
+	// Delivered counts the notifications handed to Notify.
+	Delivered uint64
+	// Dropped counts the notifications not queued because Queue were
+	// waiting.
+	Dropped uint64
+	// Discarded counts the notifications received and not handed to Notify
+	// because the Subscriber was closed.
+	Discarded uint64
+	// ObservationsDropped counts the Metrics callbacks and log entries not
+	// made because 256 were waiting, or because the Subscriber was closed.
+	ObservationsDropped uint64
+	// ObservationsDiscarded counts those given up when Close ran out of
+	// time.
+	ObservationsDiscarded uint64
+	// AbandonedCallbacks counts the calls of the application (Notify, a
+	// Metrics callback, an entry of the Logger) that were in progress when
+	// Close ran out of time and have not returned: at most one Notify and
+	// one other.
+	AbandonedCallbacks uint64
+}
+```
+
+Stats are counts of what a Subscriber did and did not do, kept by the Subscriber whether or not it has Metrics.
 
 ### type Subscriber
 
 ```go
 type Subscriber struct {
 
+	// ctx is that of Notify and Dial, ended by Close.
+
 	// closed while connected
 
-	// calling is held while Notify runs, so that Close can wait for it.
+	// deliveries calls Notify, one notification at a time; obs the other
+	// callbacks and the Logger's entries.
 
-	// runner is the goroutine of run, on which every callback runs: a
-	// Close called there does not wait for it.
+	// callbacks are the goroutines of deliveries and obs while in a call:
+	// a Close there does not wait for them.
+
+	// runner is the goroutine of run, on which Dial runs: a Close called
+	// there does not wait for it.
 
 }
 ```
@@ -67,7 +104,7 @@ NewSubscriber returns a running Subscriber. It does not wait for the VTN; use Re
 func (s *Subscriber) Close() error
 ```
 
-Close disconnects and stops the Subscriber, and returns when it has stopped and a Notify in progress has returned. Notify is not called after Close has returned. Close may be called more than once, from several goroutines at the same time, and from Notify, Dial, the Metrics callbacks and the Logger's handler: from there it does not wait for the callback it is called from, which goes on until it returns, nor for what the Subscriber's goroutine still has to do to stop. A goroutine that Notify waits for is not Notify: a Close there waits for Notify, which must not wait for it.
+Close is Shutdown with a context that ends after 5 seconds.
 
 #### func (Subscriber) Ready
 
@@ -75,7 +112,7 @@ Close disconnects and stops the Subscriber, and returns when it has stopped and 
 func (s *Subscriber) Ready(ctx context.Context) error
 ```
 
-Ready waits until the Subscriber is connected: from then on, what the VTN sends is received.
+Ready waits until the Subscriber is connected: from then on, what the VTN sends is received. It also waits, within ctx, until the Metrics callbacks handed over before, OnConnected for that connection among them, have been called: whoever is told the Subscriber is ready finds it in the metrics.
 
 #### func (Subscriber) Sessions
 
@@ -84,6 +121,24 @@ func (s *Subscriber) Sessions() int
 ```
 
 Sessions is the number of times the Subscriber has connected. It grows by one with every reconnect: a client that searches after a reconnect watches it.
+
+#### func (Subscriber) Shutdown
+
+```go
+func (s *Subscriber) Shutdown(ctx context.Context) error
+```
+
+Shutdown disconnects and stops the Subscriber, ends the context of Notify, and waits until it has stopped and a Notify in progress has returned, or until ctx ends. Notifications that were received and not yet handed to Notify are not: they are counted (Discarded of Stats). It then waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded. When ctx ends first, a Notify or other callback in progress is abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err(); what the Subscriber itself does to stop is its own code, which ends promptly. No Notify begins after Shutdown has returned.
+
+Shutdown and Close may be called more than once, from several goroutines at the same time, and from Notify, Dial, the Metrics callbacks and the Logger's handler. From one of those they do not wait for the callbacks of the Subscriber, the one they are called from included: from Dial they return at once, and from the others when the Subscriber has stopped receiving; the callbacks still handed over run once the one in progress has returned.
+
+#### func (Subscriber) Stats
+
+```go
+func (s *Subscriber) Stats() Stats
+```
+
+Stats returns what the Subscriber has done and not done so far.
 
 ### type SubscriberConfig
 
@@ -94,13 +149,18 @@ type SubscriberConfig struct {
 	// one that failed, and is logged as Notify below.
 	Dial func(ctx context.Context) (*client.NotificationStream, error)
 	// Notify is called for each notification, one at a time, in the order
-	// the VTN sends them. Required. It should return soon: nothing else is
-	// received meanwhile, and a VTN disconnects a client that falls behind.
-	// It may call Close (see Close). A Notify that does not return
-	// normally is logged at error level, as "websocket: callback did not
-	// return normally" with the fields callback, value and stack, and the
-	// Subscriber goes on with the next notification.
+	// the VTN sends them, on a goroutine of the Subscriber that does not
+	// read the connection. Required. It should return soon: what arrives
+	// meanwhile waits in a queue (see Queue). It may call Close (see
+	// Close). A Notify that does not return normally is logged at error
+	// level, as "websocket: callback did not return normally" with the
+	// fields callback, value and stack, and the Subscriber goes on with
+	// the next notification.
 	Notify func(ctx context.Context, n openadr.Notification)
+	// Queue is the number of received notifications that may wait for
+	// Notify; 256 when zero. One that arrives while the queue is full is
+	// dropped: counted (Dropped of Stats) and logged.
+	Queue int
 	// KeepAlive is how often the VTN is pinged; a connection on which
 	// nothing is heard for two and a half times as long is given up and
 	// opened again. 30 seconds when zero.
