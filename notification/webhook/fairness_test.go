@@ -158,8 +158,8 @@ func (h *hangingHosts) route(s *Sender) {
 }
 
 // The notifications of one owner to webhooks that do not answer have one
-// worker of the default four at most: two owners with two such webhooks
-// each leave two workers, and another owner's notification is delivered at
+// worker of the default eight at most: two owners with two such webhooks
+// each leave six workers, and another owner's notification is delivered at
 // once, not after their timeout.
 func TestSenderOwnerHasItsShareOfTheWorkers(t *testing.T) {
 	h := newHangingHosts(t)

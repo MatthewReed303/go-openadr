@@ -55,6 +55,22 @@ func TestFinishAfterTheDoneLaneClosed(t *testing.T) {
 	})
 }
 
+// Without a configuration, 8 workers deliver, one owner has one of them
+// with a request on its way, and 256 x 8 notifications may wait in all,
+// an eighth of them for one owner.
+func TestDefaultWorkers(t *testing.T) {
+	s := NewSender(SenderConfig{})
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+	}()
+	if s.cfg.Workers != 8 || s.ownerInFlight != 1 || s.total != 2048 || s.perOwner != 256 {
+		t.Errorf("workers %d, owner in flight %d, total %d, owner's share %d; want 8, 1, 2048, 256",
+			s.cfg.Workers, s.ownerInFlight, s.total, s.perOwner)
+	}
+}
+
 // Retry-After is delay-seconds, digits only, or an HTTP-date (RFC 9110,
 // section 10.2.3).
 func TestRetryAfter(t *testing.T) {

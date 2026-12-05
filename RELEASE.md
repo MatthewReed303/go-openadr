@@ -1,5 +1,38 @@
 # go-openadr Releases
 
+## v0.13.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.12.0
+
+A minor release that changes one default: `webhook.Sender` runs 8 workers when `SenderConfig.Workers` is zero, where it ran 4. LIMITATIONS.md now states the bound on the VTN's calls of `Config.Webhooks` that have not returned. No API changes and no dependency changes; the policy pin stays at 1.7.
+
+Who notices: a program that builds a `webhook.Sender` without setting `Workers`, as openadrctl does. It has up to 8 webhook requests on their way at once, where it had 4, and up to 2048 notifications waiting in all (`Queue` x `Workers`), where it had 1024. A program that sets `Workers` sees no change.
+
+### Breaking
+
+- **`notification/webhook`: the default of `SenderConfig.Workers` is 8** (it was 4). One owner still has at most one of them with a request on its way, and at most an eighth of what may wait in all, no less than `Queue`, so 256 by default, as before. With the new default, as many owners as there are workers each with webhooks that do not answer means 8 owners, not 4. Measured with the default `Timeout` (10 s): 4 hosts whose webhooks never answer, held by 1, 3 or 4 owners, while another owner's notification was sent once a second for 20 seconds, or after 1200 notifications were queued for those hosts. With 8 workers, the other owner's notification was delivered within 3 ms in every case. With 4 workers, the case of 4 owners kept it waiting up to 10 s, and nothing was lost in either. Set `Workers: 4` to keep the earlier behaviour.
+
+### Tests
+
+- `notification/webhook` (`sender_internal_test.go`): `TestDefaultWorkers`. Without a configuration, 8 workers run, one owner has one of them, and 2048 notifications may wait in all, 256 of them for one owner. `TestSenderOwnerHasItsShareOfTheWorkers` now runs with the default of 8.
+- e2e (`observe_test.go`): `TestChaosRetryPolicy` counts the attempts of each create. With `RetryCreates`, the first attempt of a create that was tried again can reach the store after the second attempt's program was deleted, when its name is free again, and its program stays, as `Config.RetryCreates` and LIMITATIONS.md describe. The test required the number of programs to match the creates exactly and failed when that happened (about once in 400 runs). It now accepts such a program only for a deleted name whose create made more than one attempt, and still requires every program that was kept, no other, unique names, and a conflict only for a create that made more than one attempt.
+- e2e (`observe_test.go`): `TestRetriedCreateAppliedAfterDelete`. With `RetryCreates`, the first attempt of a create is held in the store while its caller is told the connection was lost. The second attempt creates the program, which the caller deletes; then the first attempt is answered 201, and its program is the one the store holds.
+- `notification/webhook` (`abandon_test.go`): `TestSenderCloseAbandonsACallback` lets the second notification's done function return before it closes the Sender. It counted on the function having returned once it had sent its error, and failed when Close found it still running, which counts as a second callback abandoned (about once in many runs, with the race detector). The done function is now held until the test lets it return, and the test waits until it has. New: `TestSenderCloseAbandonsTwoCallbacks`, a callback of the Metrics and a done function both running at Close are two callbacks abandoned, and none once both return.
+
+### Documentation
+
+- LIMITATIONS.md states the bound on the VTN's calls of `Config.Webhooks` that have not returned, from a hand-off or from the outbox. At most 1 such call per subscriber, and 8 in all, are outstanding. Past that, the subscriber's webhook notifications, or every subscriber's, are refused: a hand-off is dropped and counted (`ServerStats.NotificationsDropped`), and a delivery of the outbox stays recorded until the calls return.
+- OBSERVABILITY.md (retries) and LIMITATIONS.md: a repeated create of a program, VEN or resource is answered 409 while the other attempt's object exists; with `RetryCreates`, an object deleted between the attempts can be created again by the earlier attempt.
+- The default of `Workers` in the doc comments of `webhook.Sender` and `SenderConfig`, API.md and LIMITATIONS.md. docs/api regenerated.
+
+### Verification
+
+- `make check`.
+- gorelease against v0.12.0: no API changes; v0.13.0 is a valid semantic version.
+
+---
+
 ## v0.12.0
 
 **Date:** 2026-12-05

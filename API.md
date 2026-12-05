@@ -456,7 +456,7 @@ type SenderConfig struct {
 	MaxBackoff    time.Duration  // the longest wait between two attempts; default 1 minute
 	Metrics       Metrics        // OnDelivered, OnFailed, OnDropped: one per notification
 	Queue         int            // per webhook host, retries included, default 256; Queue x max(Workers, 2) in all
-	Workers       int            // requests on their way at once, one per host; default 4
+	Workers       int            // requests on their way at once, one per host; default 8
 	Logger        *slog.Logger   // failed and dropped deliveries
 	ObservationQueue int         // Metrics callbacks and log entries that may wait; default 256
 }

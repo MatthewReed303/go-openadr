@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -54,14 +55,14 @@ func (m *tallies) total(of map[string]int) (n int) {
 
 // A client with a retry policy on a network that cuts a third of its
 // connections: its calls succeed without the caller doing anything, where
-// repeating them is safe, and a create ends in exactly one object.
+// repeating them is safe, and a create leaves one object of its name.
 func TestChaosRetryPolicy(t *testing.T) {
 	seed := chaosSeed(t)
 	vtn := start(t, options{})
 	proxy := newFlakyProxy(t, strings.TrimPrefix(vtn.Server.URL, "https://"), seed)
 	ctx := context.Background()
 	metrics := newTallies()
-	transport := vtn.HTTP.Transport.(*http.Transport).Clone()
+	transport := &creates{RoundTripper: vtn.HTTP.Transport.(*http.Transport).Clone(), attempts: map[string]int{}}
 	bl, err := client.NewBL(client.Config{
 		BaseURL: proxy.url(vtn), HTTPClient: &http.Client{Transport: transport, Timeout: 5 * time.Second},
 		Credentials: &client.Credentials{ClientID: "bl", ClientSecret: "bl-secret", TokenURL: proxy.url(vtn) + "/auth/token"},
@@ -81,10 +82,18 @@ func TestChaosRetryPolicy(t *testing.T) {
 	fail := &failures{t: t}
 	var (
 		wg        sync.WaitGroup
-		meant     atomic.Int64
 		conflicts atomic.Int64
 		stormOver atomic.Bool
+		mu        sync.Mutex
+		kept      = map[string]bool{} // created, and not deleted
+		deleted   = map[string]bool{}
+		conflict  = map[string]bool{}
 	)
+	mark := func(of map[string]bool, name string) {
+		mu.Lock()
+		of[name] = true
+		mu.Unlock()
+	}
 	storm := make(chan struct{})
 	go func() {
 		defer close(storm)
@@ -98,12 +107,13 @@ func TestChaosRetryPolicy(t *testing.T) {
 		wg.Go(func() {
 			for i := 0; i < perWriter || !stormOver.Load(); i++ {
 				name := fmt.Sprintf("program-%d-%d", wkr, i)
-				meant.Add(1)
-				p, err := bl.CreateProgram(ctx, openadr.Program{Name: name})
+				p, err := bl.CreateProgram(context.WithValue(ctx, createOf{}, name), openadr.Program{Name: name})
 				switch {
 				case errors.Is(err, openadr.ErrConflict):
 					// The first attempt arrived and its answer did not.
 					conflicts.Add(1)
+					mark(kept, name)
+					mark(conflict, name)
 					continue
 				case err != nil:
 					fail.add("creating %s: %v", name, err)
@@ -122,8 +132,10 @@ func TestChaosRetryPolicy(t *testing.T) {
 					if _, err := bl.DeleteProgram(ctx, p.ID); err != nil && !errors.Is(err, openadr.ErrNotFound) {
 						fail.add("deleting %s: %v", name, err)
 					}
-					meant.Add(-1)
+					mark(deleted, name)
+					continue
 				}
+				mark(kept, name)
 			}
 		})
 	}
@@ -134,9 +146,33 @@ func TestChaosRetryPolicy(t *testing.T) {
 		t.Fatal("no connection was cut")
 	}
 	consistent(t, vtn.Store)
+	// Every program kept exists, and no other, but one: the first attempt
+	// of a create that was tried again (RetryCreates) may reach the store
+	// after the second, which the caller was answered. While the second's
+	// program exists, the first is refused for its name, and it is the
+	// conflict a caller sees when the second attempt is the later one
+	// (above). Once that program is deleted, the name is free, and the
+	// first attempt's program stays: the caller took that on with
+	// RetryCreates, and finds it by its name.
 	all, _ := vtn.Store.Programs().List(ctx, storage.ProgramFilter{})
-	if int64(len(all)) != meant.Load() {
-		t.Errorf("%d programs exist, %d were meant to", len(all), meant.Load())
+	late := 0
+	for _, p := range all {
+		switch {
+		case kept[p.Name]:
+			delete(kept, p.Name)
+		case deleted[p.Name] && transport.tried(p.Name) > 1:
+			late++
+		default:
+			t.Errorf("program %s (%s) exists, and was not meant to", p.Name, p.ID)
+		}
+	}
+	for name := range kept {
+		t.Errorf("program %s does not exist, and was meant to", name)
+	}
+	for name := range conflict {
+		if n := transport.tried(name); n < 2 {
+			t.Errorf("the create of %s was answered with a conflict after %d attempts", name, n)
+		}
 	}
 
 	// The metrics add up: every call that began ended, one way.
@@ -155,8 +191,145 @@ func TestChaosRetryPolicy(t *testing.T) {
 		}
 	}
 	metrics.mu.Unlock()
-	t.Logf("%d connections cut; %d calls in %d attempts; %d creates answered with a conflict for their own first attempt",
-		proxy.cuts.Load(), requests, metrics.attempts.Load(), conflicts.Load())
+	t.Logf("%d connections cut; %d calls in %d attempts; %d creates answered with a conflict for their own first attempt; %d first attempts stored after their program was deleted",
+		proxy.cuts.Load(), requests, metrics.attempts.Load(), conflicts.Load(), late)
+}
+
+// With RetryCreates, a create whose answer was lost is sent again, and
+// the first attempt may reach the store after the second: here, after
+// the second attempt's program was answered and deleted. The name is
+// then free, and the first attempt creates its program.
+func TestRetriedCreateAppliedAfterDelete(t *testing.T) {
+	mem := storage.NewMemory()
+	held := &heldCreate{Collection: mem.Programs(), entered: make(chan struct{}), release: make(chan struct{})}
+	vtn := start(t, options{store: heldStore{Store: mem, programs: held}})
+	first := &answerLost{RoundTripper: vtn.HTTP.Transport, entered: held.entered, done: make(chan int, 1)}
+	t.Cleanup(func() { held.free() })
+	ctx := context.Background()
+	bl, err := client.NewBL(client.Config{
+		BaseURL: vtn.URL, HTTPClient: &http.Client{Transport: first, Timeout: 30 * time.Second},
+		Credentials:  &client.Credentials{ClientID: "bl", ClientSecret: "bl-secret", TokenURL: vtn.URL + "/auth/token"},
+		RetryPolicy:  client.NewExponentialBackoff(client.ExponentialBackoffConfig{BaseDelay: time.Millisecond, MaxDelay: time.Millisecond, MaxAttempts: 2}),
+		RetryCreates: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The first attempt reaches the store and is held there; its caller is
+	// told the connection was lost, and the second attempt creates the
+	// program.
+	p, err := bl.CreateProgram(ctx, openadr.Program{Name: "late"})
+	if err != nil {
+		t.Fatalf("creating: %v", err)
+	}
+	if _, err := bl.DeleteProgram(ctx, p.ID); err != nil {
+		t.Fatalf("deleting: %v", err)
+	}
+	held.free()
+	if status := <-first.done; status != http.StatusCreated {
+		t.Fatalf("the first attempt was answered %d", status)
+	}
+
+	all, err := mem.Programs().List(ctx, storage.ProgramFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Name != "late" || all[0].ID == p.ID {
+		t.Fatalf("the store holds %+v; want the first attempt's program, not %s", all, p.ID)
+	}
+}
+
+// heldStore is a store whose programs are a heldCreate.
+type heldStore struct {
+	storage.Store
+	programs *heldCreate
+}
+
+func (s heldStore) Programs() storage.Collection[openadr.Program, storage.ProgramFilter] {
+	return s.programs
+}
+
+// heldCreate holds the first Create of a program until it is freed.
+type heldCreate struct {
+	storage.Collection[openadr.Program, storage.ProgramFilter]
+	once, freed sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (c *heldCreate) Create(ctx context.Context, v openadr.Program) error {
+	first := false
+	c.once.Do(func() { first = true })
+	if first {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Collection.Create(ctx, v)
+}
+
+func (c *heldCreate) free() { c.freed.Do(func() { close(c.release) }) }
+
+// answerLost sends the first create of a program on, and tells its
+// caller the connection was lost once the request has reached the store.
+// The status the VTN answers it is sent on done.
+type answerLost struct {
+	http.RoundTripper
+	once    sync.Once
+	entered <-chan struct{}
+	done    chan int
+}
+
+func (a *answerLost) RoundTrip(r *http.Request) (*http.Response, error) {
+	first := false
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/programs") {
+		a.once.Do(func() { first = true })
+	}
+	if !first {
+		return a.RoundTripper.RoundTrip(r)
+	}
+	go func() {
+		resp, err := a.RoundTripper.RoundTrip(r.Clone(context.WithoutCancel(r.Context())))
+		if err != nil {
+			a.done <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		a.done <- resp.StatusCode
+	}()
+	select {
+	case <-a.entered:
+		return nil, io.ErrUnexpectedEOF
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("the first create did not reach the store")
+	}
+}
+
+// createOf is the key of the name of the program a create is for, in the
+// context of the call.
+type createOf struct{}
+
+// creates counts the attempts of each create of a program.
+type creates struct {
+	http.RoundTripper
+	mu       sync.Mutex
+	attempts map[string]int
+}
+
+func (c *creates) RoundTrip(r *http.Request) (*http.Response, error) {
+	if name, ok := r.Context().Value(createOf{}).(string); ok && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/programs") {
+		c.mu.Lock()
+		c.attempts[name]++
+		c.mu.Unlock()
+	}
+	return c.RoundTripper.RoundTrip(r)
+}
+
+// tried returns how many attempts the create of name made.
+func (c *creates) tried(name string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.attempts[name]
 }
 
 // socketTallies is the Metrics of a WebSocket subscriber and of the VTN's
