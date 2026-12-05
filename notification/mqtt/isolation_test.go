@@ -241,12 +241,22 @@ func TestSubscriberQueueOverflowCounted(t *testing.T) {
 	}
 	pub.Publish("events/create", []byte(eventNotification))
 	within(t, "Notify", g.entered)
-	for range 9 {
+	// Two wait behind the one in Notify: the queue is full.
+	for range 2 {
 		pub.Publish("events/create", []byte(eventNotification))
 	}
-	eventually(t, "ten notifications received", func() bool { return s.Stats().Received == 10 })
-	if st := s.Stats(); st.Dropped != 7 {
-		t.Errorf("Stats %+v: want 7 dropped, one in Notify and two queued", st)
+	eventually(t, "the queue full", func() bool { return s.Stats().Received == 3 && s.deliveries.Waiting() == 2 })
+	for range 7 {
+		pub.Publish("events/create", []byte(eventNotification))
+	}
+	// A notification is counted as received before it is queued or
+	// dropped: Stats are read once each of the ten is accounted for.
+	eventually(t, "ten notifications received and accounted for", func() bool {
+		st := s.Stats()
+		return st.Received == 10 && st.Delivered+st.Dropped+st.Discarded+uint64(s.deliveries.Waiting()) == st.Received
+	})
+	if st, queued := s.Stats(), s.deliveries.Waiting(); st.Delivered != 1 || st.Dropped != 7 || st.Discarded != 0 || queued != 2 {
+		t.Errorf("Stats %+v, %d queued: want one in Notify, two queued and 7 dropped", st, queued)
 	}
 	eventually(t, "OnDropped for each", func() bool { return m.get().dropped == 7 })
 	g.open()

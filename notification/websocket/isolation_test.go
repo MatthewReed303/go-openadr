@@ -231,12 +231,22 @@ func TestQueueOverflowCounted(t *testing.T) {
 	}
 	v.notify(t)
 	within(t, "Notify", g.entered)
-	for range 6 {
+	// Two wait behind the one in Notify: the queue is full.
+	for range 2 {
 		v.notify(t)
 	}
-	eventually(t, "seven notifications received", func() bool { return s.Stats().Received == 7 })
-	if st := s.Stats(); st.Dropped != 4 {
-		t.Errorf("Stats %+v: want 4 dropped, one in Notify and two queued", st)
+	eventually(t, "the queue full", func() bool { return s.Stats().Received == 3 && s.deliveries.Waiting() == 2 })
+	for range 4 {
+		v.notify(t)
+	}
+	// A notification is counted as received before it is queued or
+	// dropped: Stats are read once each of the seven is accounted for.
+	eventually(t, "seven notifications received and accounted for", func() bool {
+		st := s.Stats()
+		return st.Received == 7 && st.Delivered+st.Dropped+st.Discarded+uint64(s.deliveries.Waiting()) == st.Received
+	})
+	if st, queued := s.Stats(), s.deliveries.Waiting(); st.Delivered != 1 || st.Dropped != 4 || st.Discarded != 0 || queued != 2 {
+		t.Errorf("Stats %+v, %d queued: want one in Notify, two queued and 4 dropped", st, queued)
 	}
 	h.Wait(t, "the dropped notifications logged", hasEntry("queue full"))
 	g.open()

@@ -320,6 +320,14 @@ func (l *Lane) Running() bool {
 	return l.running
 }
 
+// Waiting returns the number of calls queued and not yet taken by the
+// lane's goroutine.
+func (l *Lane) Waiting() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.queue) - l.head
+}
+
 // Stats returns what the lane has not run.
 func (l *Lane) Stats() Stats {
 	s := Stats{Dropped: l.dropped.Load(), Discarded: l.discarded.Load()}
