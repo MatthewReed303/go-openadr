@@ -78,7 +78,14 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   when the Publisher or Subscriber stops, is given up and counted
   (`AbandonedDials`); it keeps its goroutine until it returns, no other
   attempt is made meanwhile (the queue of a Publisher fills, then drops
-  and counts), and a connection it makes then is closed.
+  and counts), and a connection it makes then is closed. After the
+  handshake, `Put` of a `ClientSessionCache` runs on a goroutine of its
+  own, in order: one that blocks holds up the `Put`s after it (16 wait,
+  then they are dropped and counted) and nothing else. TLS renegotiation
+  is never accepted, and `Rand` is `crypto/rand`. The same holds for the
+  notification stream of `client.VEN` and `client.BL` over an
+  `*http.Transport`; another `RoundTripper` is the application's code,
+  and its stream is read through it.
 - The `Notify` of the MQTT and WebSocket `Subscriber`s is fed from a queue
   of `SubscriberConfig.Queue` (256). A notification that arrives while it
   is full is dropped; an MQTT one has already been acknowledged to the

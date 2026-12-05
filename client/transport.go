@@ -32,6 +32,7 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/tlssession"
 	"github.com/otfabric/go-openadr/internal/wire"
 	"github.com/otfabric/go-openadr/internal/wire/codecs"
 )
@@ -103,6 +104,9 @@ type core struct {
 	metrics      Metrics
 	attempts     AttemptMetrics
 	logger       guard.Logger
+	// puts keeps the code of the TLS configuration of a notification
+	// stream off the goroutine that reads it (see streamClient).
+	puts *tlssession.Puts
 }
 
 func newCore(cfg Config) (*core, error) {
@@ -141,6 +145,7 @@ func newCore(cfg Config) (*core, error) {
 		metrics:      cfg.Metrics,
 		logger:       guard.NewLogger(cfg.Logger, "openadr"),
 	}
+	c.puts = tlssession.New(c.logger)
 	if c.retry == nil {
 		c.retry = NoRetry()
 	}

@@ -31,7 +31,16 @@ type Broker struct {
 	// that publishes or reads: an attempt that has not returned 30 seconds
 	// after it began, or when the Publisher or Subscriber stops, is given
 	// up and counted (AbandonedDials of Stats), and no other attempt is
-	// made until it has returned.
+	// made until it has returned. After the handshake no code of it runs on
+	// the goroutine that reads the connection: Put of a ClientSessionCache,
+	// which a session ticket from the broker calls, runs on the goroutine of
+	// the Publisher's or Subscriber's own, one at a time and in order (16
+	// may wait; one that comes while 16 do is not made, and is counted in
+	// TLSSessionsDropped of Stats); Time is called during the handshake and
+	// once more at its end, in VerifyConnection, and the time a session
+	// ticket asks for after it follows from that reading; renegotiation is
+	// never accepted, whatever Renegotiation says; and Rand is
+	// crypto/rand, whatever Rand says.
 	TLS *tls.Config
 	// Backoff is the wait before a second attempt to connect, doubled for
 	// each one after, up to a minute; 1 second when zero. It is also the
@@ -202,6 +211,10 @@ type PublisherStats struct {
 	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
 	// given up (see Broker.TLS).
 	AbandonedDials, AbandonedDialsTotal uint64
+	// TLSSessionsDropped counts the session tickets from the broker not
+	// handed to the ClientSessionCache of Broker.TLS, because 16 waited
+	// for its Put (see Broker.TLS).
+	TLSSessionsDropped uint64
 }
 ```
 
@@ -347,6 +360,10 @@ type SubscriberStats struct {
 	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
 	// given up (see Broker.TLS).
 	AbandonedDials, AbandonedDialsTotal uint64
+	// TLSSessionsDropped counts the session tickets from the broker not
+	// handed to the ClientSessionCache of Broker.TLS, because 16 waited
+	// for its Put (see Broker.TLS).
+	TLSSessionsDropped uint64
 }
 ```
 

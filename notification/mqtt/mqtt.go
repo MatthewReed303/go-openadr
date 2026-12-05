@@ -26,6 +26,7 @@ import (
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/lane"
 	imqtt "github.com/otfabric/go-openadr/internal/mqtt"
+	"github.com/otfabric/go-openadr/internal/tlssession"
 	v310 "github.com/otfabric/go-openadr/internal/wire/v310"
 )
 
@@ -46,7 +47,16 @@ type Broker struct {
 	// that publishes or reads: an attempt that has not returned 30 seconds
 	// after it began, or when the Publisher or Subscriber stops, is given
 	// up and counted (AbandonedDials of Stats), and no other attempt is
-	// made until it has returned.
+	// made until it has returned. After the handshake no code of it runs on
+	// the goroutine that reads the connection: Put of a ClientSessionCache,
+	// which a session ticket from the broker calls, runs on the goroutine of
+	// the Publisher's or Subscriber's own, one at a time and in order (16
+	// may wait; one that comes while 16 do is not made, and is counted in
+	// TLSSessionsDropped of Stats); Time is called during the handshake and
+	// once more at its end, in VerifyConnection, and the time a session
+	// ticket asks for after it follows from that reading; renegotiation is
+	// never accepted, whatever Renegotiation says; and Rand is
+	// crypto/rand, whatever Rand says.
 	TLS *tls.Config
 	// Backoff is the wait before a second attempt to connect, doubled for
 	// each one after, up to a minute; 1 second when zero. It is also the
@@ -148,10 +158,13 @@ var (
 // that goroutine only. An attempt that has not returned within dialTimeout,
 // or when the Publisher or Subscriber stops, is given up and counted; while
 // it runs, no other attempt is made (at most one such goroutine), and when
-// it returns the connection it made, if any, is closed.
+// it returns the connection it made, if any, is closed. Each attempt
+// has a configuration of puts, which keeps the code of Broker.TLS off the
+// goroutine that reads the connection.
 type dialer struct {
 	abandoned atomic.Int64
 	total     atomic.Uint64
+	puts      *tlssession.Puts
 }
 
 // dialResult is what a connection attempt returns.
@@ -177,6 +190,7 @@ func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt
 	if d.abandoned.Load() > 0 {
 		return nil, errDialRunning
 	}
+	o.TLS = d.puts.Config(o.TLS)
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 	done := make(chan dialResult, 1)
@@ -387,6 +401,10 @@ type PublisherStats struct {
 	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
 	// given up (see Broker.TLS).
 	AbandonedDials, AbandonedDialsTotal uint64
+	// TLSSessionsDropped counts the session tickets from the broker not
+	// handed to the ClientSessionCache of Broker.TLS, because 16 waited
+	// for its Put (see Broker.TLS).
+	TLSSessionsDropped uint64
 }
 
 // Publisher sends notifications to a broker, in the order they were given,
@@ -442,7 +460,8 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	}
 	log := guard.NewLogger(cfg.Logger, "mqtt")
 	p := &Publisher{cfg: cfg, log: log, queue: make(chan message, cfg.Queue), stop: make(chan struct{}), done: make(chan struct{}),
-		obs: newObserver(log, cfg.Metrics), counts: &publisherCounts{}, dialer: &dialer{}}
+		obs: newObserver(log, cfg.Metrics), counts: &publisherCounts{}}
+	p.dialer = &dialer{puts: tlssession.New(log)}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.running = &runContext{ctx: ctx, cancel: cancel}
 	go p.run()
@@ -495,6 +514,7 @@ func (p *Publisher) Stats() PublisherStats {
 		AbandonedCallbacksTotal: o.AbandonedTotal,
 		AbandonedDials:          uint64(p.dialer.abandoned.Load()),
 		AbandonedDialsTotal:     p.dialer.total.Load(),
+		TLSSessionsDropped:      p.dialer.puts.Dropped(),
 	}
 }
 
@@ -740,6 +760,10 @@ type SubscriberStats struct {
 	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
 	// given up (see Broker.TLS).
 	AbandonedDials, AbandonedDialsTotal uint64
+	// TLSSessionsDropped counts the session tickets from the broker not
+	// handed to the ClientSessionCache of Broker.TLS, because 16 waited
+	// for its Put (see Broker.TLS).
+	TLSSessionsDropped uint64
 }
 
 // closeBound is how long Close waits.
@@ -809,6 +833,7 @@ func newSubscriber(cfg SubscriberConfig) (*Subscriber, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Subscriber{cfg: cfg, log: log, stop: make(chan struct{}), done: make(chan struct{}), connected: make(chan struct{}),
 		ctx: ctx, cancel: cancel, deliveries: lane.New(cfg.Queue, log), obs: newObserver(log, cfg.Metrics)}
+	s.dialer.puts = tlssession.New(log)
 	go s.run()
 	return s, nil
 }
@@ -869,6 +894,7 @@ func (s *Subscriber) Stats() SubscriberStats {
 		AbandonedCallbacksTotal: d.AbandonedTotal + o.AbandonedTotal,
 		AbandonedDials:          uint64(s.dialer.abandoned.Load()),
 		AbandonedDialsTotal:     s.dialer.total.Load(),
+		TLSSessionsDropped:      s.dialer.puts.Dropped(),
 	}
 }
 

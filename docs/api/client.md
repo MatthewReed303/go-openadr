@@ -291,6 +291,14 @@ func (c *BL) Resources(ctx context.Context, q ResourceQuery) ([]openadr.Resource
 
 Resources searches the resources of all VENs.
 
+#### func (BL) StreamStats
+
+```go
+func (c *BL) StreamStats() StreamStats
+```
+
+StreamStats returns the counts of the client's notification streams.
+
 #### func (BL) Subscription
 
 ```go
@@ -692,6 +700,19 @@ func (t StaticToken) Token(context.Context) (string, error)
 
 Token implements TokenSource.
 
+### type StreamStats
+
+```go
+type StreamStats struct {
+	// TLSSessionsDropped counts the session tickets from the VTN not handed
+	// to the ClientSessionCache of the TLS configuration of the client's
+	// *http.Transport, because 16 waited for its Put.
+	TLSSessionsDropped uint64
+}
+```
+
+StreamStats counts what the notification streams of a client did not do.
+
 ### type SubscriptionQuery
 
 ```go
@@ -1074,6 +1095,14 @@ func (c *VEN) Resources(ctx context.Context, q ResourceQuery) ([]openadr.Resourc
 ```
 
 Resources searches the resources of this VEN.
+
+#### func (VEN) StreamStats
+
+```go
+func (c *VEN) StreamStats() StreamStats
+```
+
+StreamStats returns the counts of the client's notification streams.
 
 #### func (VEN) Subscription
 

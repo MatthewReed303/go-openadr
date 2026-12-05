@@ -11,6 +11,7 @@ import (
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
+	"github.com/otfabric/go-openadr/internal/tlssession"
 	"github.com/otfabric/go-openadr/internal/wire"
 	"github.com/otfabric/go-openadr/internal/ws"
 )
@@ -69,7 +70,9 @@ func (c *core) openStream(ctx context.Context) (*NotificationStream, error) {
 			case <-opened:
 			}
 		}()
-		conn, err := ws.Dial(connCtx, c.hc, c.url("notifiers/ws", nil), header)
+		hc, done := c.streamClient()
+		conn, err := ws.Dial(connCtx, hc, c.url("notifiers/ws", nil), header)
+		done()
 		close(opened)
 		if err == nil {
 			if ctx.Err() != nil {
@@ -187,3 +190,46 @@ func (c *VEN) NotificationStream(ctx context.Context) (*NotificationStream, erro
 func (c *BL) NotificationStream(ctx context.Context) (*NotificationStream, error) {
 	return c.core.stream(ctx)
 }
+
+// streamClient returns the HTTP client that opens one notification stream,
+// and what to call once it is open. When the client's transport is an
+// *http.Transport (http.DefaultTransport for none) whose TLS configuration
+// has a ClientSessionCache, Renegotiation or Rand, the stream's has a copy
+// of it whose ClientSessionCache's Put
+// runs on a goroutine of the client's, whose Time is read until the end
+// of the handshake, and which never renegotiates (see StreamStats): the
+// goroutine that reads the stream reads the TLS connection, and runs no
+// code of that configuration. Another transport is the application's
+// code, used as it is.
+func (c *core) streamClient() (*http.Client, func()) {
+	rt := c.hc.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	t, ok := rt.(*http.Transport)
+	if !ok || !tlssession.Needed(t.TLSClientConfig) {
+		return c.hc, func() {}
+	}
+	clone := t.Clone()
+	clone.TLSClientConfig = c.puts.Config(t.TLSClientConfig)
+	hc := *c.hc
+	hc.Transport = clone
+	return &hc, clone.CloseIdleConnections
+}
+
+// StreamStats counts what the notification streams of a client did not
+// do.
+type StreamStats struct {
+	// TLSSessionsDropped counts the session tickets from the VTN not handed
+	// to the ClientSessionCache of the TLS configuration of the client's
+	// *http.Transport, because 16 waited for its Put.
+	TLSSessionsDropped uint64
+}
+
+// StreamStats returns the counts of the client's notification streams.
+func (c *VEN) StreamStats() StreamStats {
+	return StreamStats{TLSSessionsDropped: c.core.puts.Dropped()}
+}
+
+// StreamStats returns the counts of the client's notification streams.
+func (c *BL) StreamStats() StreamStats { return StreamStats{TLSSessionsDropped: c.core.puts.Dropped()} }
