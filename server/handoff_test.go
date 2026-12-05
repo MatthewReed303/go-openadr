@@ -226,8 +226,9 @@ func TestHandOffsWaitingAreBounded(t *testing.T) {
 	}
 }
 
-// Shutdown discards the hand-offs still waiting, counted, and does not
-// wait for one that does not return.
+// Shutdown lets the VTN make the hand-offs waiting when it begins for a
+// bound of its own; what is still waiting past it is discarded and
+// counted, and a hand-off that does not return is given up and counted.
 func TestShutdownDiscardsTheHandOffsWaiting(t *testing.T) {
 	b := &blockedMechanism{entered: make(chan struct{}), release: make(chan struct{})}
 	vtn := newBoundedVTN(t, server.Config{Store: storage.NewMemory(), Webhooks: b})
@@ -243,12 +244,13 @@ func TestShutdownDiscardsTheHandOffsWaiting(t *testing.T) {
 			arrived(t, "the first hand-off", b.entered)
 		}
 	}
+	t.Cleanup(server.SetHandoffDrain(200 * time.Millisecond))
 	began := time.Now()
 	if err := vtn.Close(); err != nil {
 		t.Errorf("Close = %v", err)
 	}
-	if took := time.Since(began); took > 2*time.Second {
-		t.Errorf("Close took %v", took)
+	if took := time.Since(began); took < 200*time.Millisecond || took > 2*time.Second {
+		t.Errorf("Close took %v, want the bound of the drain, 200ms, and little more", took)
 	}
 	st := statsOf(vtn)
 	if st.HandoffsDiscarded != 3 || st.AbandonedCalls != 1 {
@@ -324,5 +326,37 @@ func TestShutdownIsBoundedWhileAHandOffRuns(t *testing.T) {
 	}
 	if n := statsOf(vtn).ShutdownAbandoned; n != 1 {
 		t.Errorf("ShutdownAbandoned = %d, want 1", n)
+	}
+}
+
+// Shutdown hands over what waits to be handed over when it begins, while
+// the mechanism is healthy: nothing is discarded.
+func TestShutdownHandsOverWhatWaits(t *testing.T) {
+	sender := &slowSender{entered: make(chan struct{}), release: make(chan struct{})}
+	vtn := newBoundedVTN(t, server.Config{Store: storage.NewMemory(), Webhooks: sender})
+	release := sync.OnceFunc(func() { close(sender.release) })
+	t.Cleanup(release)
+	id := created(t, vtn, "/programs", `{"programName":"p"}`)
+	subscribeWebhook(t, vtn, "bl", "PROGRAM", "UPDATE", "https://example.com/hook")
+	for i := range 4 {
+		if r := call(vtn, "PUT", "/programs/"+id, "bl", fmt.Sprintf(`{"programName":"w%d"}`, i)); r.status != http.StatusOK {
+			t.Fatalf("update %d: %d %s", i, r.status, r.body)
+		}
+		if i == 0 {
+			arrived(t, "the first hand-off", sender.entered)
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- vtn.Close() }()
+	time.Sleep(50 * time.Millisecond)
+	release()
+	if err := <-closed; err != nil {
+		t.Errorf("Close = %v", err)
+	}
+	if got := sender.sent(); len(got) != 4 {
+		t.Errorf("sent %d of 4", len(got))
+	}
+	if st := statsOf(vtn); st.HandoffsDiscarded != 0 || st.AbandonedCalls != 0 {
+		t.Errorf("HandoffsDiscarded = %d, AbandonedCalls = %d, want none", st.HandoffsDiscarded, st.AbandonedCalls)
 	}
 }

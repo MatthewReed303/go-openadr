@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 
 	openadr "github.com/otfabric/go-openadr"
 )
@@ -332,6 +333,52 @@ func (s *Server) announceLoss(object openadr.ObjectType, owner string, lost int)
 		slog.String("object", string(object)), slog.String("client", owner), slog.Int("lost_before", lost))
 	if m := s.lossMetrics; m != nil {
 		s.observations.Post("NotificationLossMetrics.OnNotificationsLost", func() { m.OnNotificationsLost(object, lost) })
+	}
+}
+
+// handoffDrain bounds how long Shutdown lets the VTN finish what it was
+// given before it began, besides its context. A variable for the tests.
+var handoffDrain = 2 * time.Second
+
+// drain lets the hand-offs waiting be made, and then the outbox do what
+// was posted to it (the answers of the sender, the deliveries the
+// hand-offs recorded), for at most handoffDrain and until ctx ends.
+// Writes that hand in meanwhile are drained too. What is left then is for
+// Shutdown to discard and count; what the outbox recorded stays recorded.
+func (s *Server) drain(ctx context.Context) {
+	timer := time.NewTimer(handoffDrain)
+	defer timer.Stop()
+	ts := &s.order
+	for {
+		ts.mu.Lock()
+		// No worker runs only when no owner is in turn or busy: nothing
+		// waits.
+		workers, idle := ts.workers, ts.idle
+		ts.mu.Unlock()
+		if workers == 0 {
+			break
+		}
+		select {
+		case <-idle:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+	if s.outbox == nil {
+		return
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for !s.outbox.quiet() {
+		select {
+		case <-tick.C:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

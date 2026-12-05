@@ -84,8 +84,11 @@ type outbox struct {
 	// client they are for, each client's in order; turn is the clients
 	// with events, in turn, one event each; wake tells the goroutine there
 	// are some.
-	events   map[string][]func()
-	turn     []string
+	events map[string][]func()
+	turn   []string
+	// waiting counts the events posted and not yet done, so that Shutdown
+	// can let them be done first (see quiet).
+	waiting  int
 	wake     chan struct{}
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -119,6 +122,7 @@ func (o *outbox) post(client string, f func()) bool {
 		o.turn = append(o.turn, client)
 	}
 	o.events[client] = append(o.events[client], f)
+	o.waiting++
 	o.mu.Unlock()
 	select {
 	case o.wake <- struct{}{}:
@@ -666,6 +670,23 @@ func webhookToken(rec storage.SubscriptionRecord, callbackURL string) (string, b
 //
 // A callback that ends its goroutine (runtime.Goexit) ends that round: a
 // new goroutine takes over.
+// do does an event, and accounts for it however it ends.
+func (o *outbox) do(f func()) {
+	defer func() {
+		o.mu.Lock()
+		o.waiting--
+		o.mu.Unlock()
+	}()
+	f()
+}
+
+// quiet reports whether every event posted to the outbox has been done.
+func (o *outbox) quiet() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.waiting == 0
+}
+
 func (o *outbox) run() {
 	normal := false
 	defer func() {
@@ -686,7 +707,7 @@ func (o *outbox) loop() {
 		// What was posted before a callback ended the goroutine before
 		// this one is done first.
 		for f := o.nextEvent(); f != nil; f = o.nextEvent() {
-			f()
+			o.do(f)
 		}
 		select {
 		case <-o.stop:

@@ -281,3 +281,41 @@ func TestOutboxRecordingThatDoesNotReturn(t *testing.T) {
 		t.Errorf("GET: %d", r.status)
 	}
 }
+
+// slowForgetting is storage.Memory as the outbox sees it, whose
+// RemoveDelivery takes d.
+type slowForgetting struct {
+	*storage.Memory
+	d time.Duration
+}
+
+func (o slowForgetting) RemoveDelivery(ctx context.Context, id string) error {
+	if err := pause(ctx, o.d); err != nil {
+		return err
+	}
+	return o.Memory.RemoveDelivery(ctx, id)
+}
+
+// Shutdown lets the outbox take up the answers the sender gave before it
+// began: what was delivered is forgotten, not sent again by the next VTN.
+func TestShutdownLetsTheOutboxTakeUpTheAnswers(t *testing.T) {
+	mem := storage.NewMemory()
+	sender := &holding{}
+	vtn := newBoundedVTN(t, server.Config{Store: mem, Outbox: slowForgetting{mem, 20 * time.Millisecond}, Webhooks: sender, RedeliverEvery: time.Hour})
+	var urls []string
+	for i := range 5 {
+		urls = append(urls, fmt.Sprintf(`{"objects":["PROGRAM"],"operations":["CREATE"],"callbackUrl":"https://example.com/hook%d"}`, i))
+	}
+	if r := call(vtn, "POST", "/subscriptions", "bl", `{"clientName":"bl","objectOperations":[`+strings.Join(urls, ",")+`]}`); r.status != 201 {
+		t.Fatalf("subscription: %d %s", r.status, r.body)
+	}
+	created(t, vtn, "/programs", `{"programName":"p"}`)
+	sender.wait(t, "the five deliveries", func(sent []string, _ map[string]string) bool { return len(sent) == 5 })
+	sender.confirmAll()
+	if err := vtn.Close(); err != nil {
+		t.Errorf("Close = %v", err)
+	}
+	if n := pending(t, mem); n != 0 {
+		t.Errorf("%d delivered notifications are still recorded after Close", n)
+	}
+}

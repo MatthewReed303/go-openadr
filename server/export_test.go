@@ -2,7 +2,10 @@
 
 package server
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // SetReserveWaiting makes s call f each time a write starts to wait for a
 // reservation that another write holds. It is set before s serves.
@@ -36,4 +39,12 @@ func HoldHandOff(s *Server, entered chan<- struct{}, release <-chan struct{}) {
 	s.order.mu.Lock()
 	defer s.order.mu.Unlock()
 	s.queueLocked("held", []handoff{{owner: "held", f: func() { close(entered); <-release }}})
+}
+
+// SetHandoffDrain sets how long Shutdown lets the VTN finish what it was
+// given, for every Server, until the returned function is called.
+func SetHandoffDrain(d time.Duration) (restore func()) {
+	old := handoffDrain
+	handoffDrain = d
+	return func() { handoffDrain = old }
 }

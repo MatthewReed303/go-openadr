@@ -91,7 +91,9 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   over the mechanism itself. A `Send` or `Publish` of the application's that
   has not returned within `NotificationTimeout` keeps its goroutine until
   it returns, and until then the notifications of that mechanism are
-  dropped, counted. `Shutdown` discards those still waiting (counted).
+  dropped, counted. `Shutdown` hands over what waits for at most 2
+  seconds (a bound that cannot be configured) and its context, and then
+  discards what is left (counted).
 - With an `Outbox`, `Config.Now` gives the time of each record while
   notifications are prepared, within `NotificationTimeout`: a notification
   whose clock has not answered by then is sent once, unrecorded. A call of

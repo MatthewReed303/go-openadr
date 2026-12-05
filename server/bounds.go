@@ -70,7 +70,8 @@ type ServerStats struct {
 	// were lost before it: NotificationLossMetrics), or because a call of
 	// the same mechanism (Config.Webhooks, Config.MQTT) that was given up
 	// on had not returned yet. HandoffsDiscarded counts those still
-	// waiting when Shutdown began.
+	// waiting when Shutdown had let the VTN hand over what waited for as
+	// long as it does.
 	NotificationsDropped, HandoffsDiscarded uint64
 	// ObservationsDropped counts log entries of the VTN's own goroutines
 	// (the outbox) that were dropped because 256 were waiting for the
@@ -252,8 +253,11 @@ func (s *Server) reportLater(fail *guard.Failure) {
 // Shutdown ends what the Server has running of its own: the WebSockets of
 // its clients, which the HTTP server that serves it does not close when it
 // shuts down, because those connections are no longer its own; the
-// hand-offs of notifications, of which those still waiting are discarded
-// and counted (ServerStats.HandoffsDiscarded); the sending again of
+// hand-offs of notifications, which it first lets the VTN make, and the
+// outbox take up, for up to 2 seconds (and until ctx ends), with the
+// mechanisms and the outbox still running, and of which those still
+// waiting then are discarded and counted (ServerStats.HandoffsDiscarded);
+// the sending again of
 // recorded notifications (Config.Outbox); and the log entries and metrics
 // of its own goroutines. New WebSockets are refused after, and an
 // Authorizer decision that allows refuses. The store calls of the VTN's
@@ -266,6 +270,10 @@ func (s *Server) reportLater(fail *guard.Failure) {
 func (s *Server) Shutdown(ctx context.Context) error {
 	// From here a decision that allows has refused (Authorizer).
 	s.closed.Store(true)
+	// What waits to be handed over is handed over first, and the outbox
+	// does what was posted to it, for a bounded time, while the mechanisms
+	// and the outbox still run.
+	s.drain(ctx)
 	s.cancel()
 	var left int
 	if s.outbox != nil {
