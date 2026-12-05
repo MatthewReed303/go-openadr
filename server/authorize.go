@@ -244,8 +244,13 @@ func refusalOf(err error) *refusal {
 
 // decide asks the Authorizer about ar, and reports the decision to
 // OnAuthorization. It returns nil when the operation may go on, and the
-// refusal otherwise. t is the request's record, nil for none.
-func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracked) (ref *refusal) {
+// refusal otherwise. t is the request's record, nil for none. report takes
+// the Failure of a decision that did not return normally, for the Logger;
+// nil reports it at once.
+func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracked, report func(*guard.Failure)) (ref *refusal) {
+	if report == nil {
+		report = s.logger.Report
+	}
 	d := AuthorizationDecision{ID: ar.ID, ClientID: ar.ClientID, Anonymous: ar.Anonymous, RemoteAddr: ar.RemoteAddr,
 		Operation: ar.Operation, ObjectType: ar.ObjectType, ObjectID: ar.ObjectID, Notification: ar.Notification}
 	if t != nil && ar.Notification == nil {
@@ -281,7 +286,7 @@ func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracke
 	d.Duration = time.Since(start)
 	switch {
 	case fail != nil:
-		s.logger.Report(fail)
+		report(fail)
 		d.Outcome, d.Err = DecisionFailed, fail
 		ref = &refusal{status: http.StatusInternalServerError, err: fail}
 	case timedOut:
@@ -346,7 +351,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, id auth.Ident
 	if object != nil {
 		ar.Object = object()
 	}
-	ref := s.decide(r.Context(), ar, t)
+	ref := s.decide(r.Context(), ar, t, nil)
 	if ref == nil {
 		return true
 	}
@@ -360,7 +365,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, id auth.Ident
 // notificationAllowed asks the Authorizer, when there is one, whether the
 // client of a subscription or a ven is sent a notification. body is the
 // notification as it would be sent.
-func (s *Server) notificationAllowed(ctx context.Context, clientID string, readsAll bool, sub subject, body []byte, nd NotificationDecision) bool {
+func (s *Server) notificationAllowed(ctx context.Context, clientID string, readsAll bool, sub subject, body []byte, nd NotificationDecision, report func(*guard.Failure)) bool {
 	if s.authorizer == nil {
 		return true
 	}
@@ -371,7 +376,7 @@ func (s *Server) notificationAllowed(ctx context.Context, clientID string, reads
 	if n, err := s.codec.UnmarshalNotification(body); err == nil {
 		ar.Object = n.Object
 	}
-	return s.decide(ctx, ar, nil) == nil
+	return s.decide(ctx, ar, nil, report) == nil
 }
 
 // copyOf returns a copy of v that shares nothing with it, by way of its

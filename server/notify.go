@@ -14,6 +14,7 @@ import (
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/auth"
 	"github.com/otfabric/go-openadr/internal/decide"
+	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/server/storage"
 )
 
@@ -62,9 +63,20 @@ func (s *Server) notify(ctx context.Context, tk *ticket, op openadr.Operation, s
 // describe reads the store, it is called within the bound of the
 // preparation.
 func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation, kind openadr.ObjectType, describe func(context.Context) subject, reads bool) {
-	var work []handoff
+	var (
+		work []handoff
+		p    *prep
+	)
 	// Handed in whatever happens: the writes after this one wait for it.
-	defer func() { s.handIn(tk, work) }()
+	// What the preparation has to log is logged after that: no code of the
+	// application but the calls bounded by the preparation runs while the
+	// ticket is held.
+	defer func() {
+		s.handIn(tk, work)
+		if p != nil {
+			p.flushLogs()
+		}
+	}()
 	if !s.notifies() {
 		return
 	}
@@ -74,7 +86,7 @@ func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation,
 	if reads {
 		var err error
 		if sub, err = read(p, "Store", func(ctx context.Context) (subject, error) { return describe(ctx), nil }); err != nil {
-			s.logNotify(subject{kind: kind}, err)
+			p.logNotify(subject{kind: kind}, err)
 			return
 		}
 	} else {
@@ -102,6 +114,49 @@ type prep struct {
 	s    *Server
 	ctx  context.Context
 	work []handoff
+
+	// logs are the entries of the Logger the preparation makes, made by
+	// flushLogs once the write's ticket is handed in; flushed says they
+	// were. A call given up on that fails later logs at once, on its own
+	// goroutine.
+	logMu   sync.Mutex
+	logs    []func()
+	flushed bool
+}
+
+// later makes f, an entry of the Logger, after the ticket is handed in, or
+// at once when that has happened.
+func (p *prep) later(f func()) {
+	p.logMu.Lock()
+	if !p.flushed {
+		p.logs = append(p.logs, f)
+		p.logMu.Unlock()
+		return
+	}
+	p.logMu.Unlock()
+	f()
+}
+
+// logNotify logs, later, that a notification of sub failed with err.
+func (p *prep) logNotify(sub subject, err error) {
+	p.later(func() { p.s.logNotify(sub, err) })
+}
+
+// report logs, later, a call of the application's code that did not
+// return normally.
+func (p *prep) report(fail *guard.Failure) {
+	p.later(func() { p.s.logger.Report(fail) })
+}
+
+// flushLogs makes the entries the preparation has collected.
+func (p *prep) flushLogs() {
+	p.logMu.Lock()
+	logs := p.logs
+	p.logs, p.flushed = nil, true
+	p.logMu.Unlock()
+	for _, f := range logs {
+		f()
+	}
 }
 
 // newPrep starts a preparation for an operation whose request has ctx: it
@@ -132,7 +187,7 @@ func read[T any](p *prep, callback string, f func(ctx context.Context) (T, error
 	case refused:
 		return r.v, errPrepNotCalled
 	case fail != nil:
-		p.s.logger.Report(fail)
+		p.report(fail)
 		return r.v, fail
 	case !ok:
 		p.s.stats.abandoned.Add(1)
@@ -150,14 +205,14 @@ func (p *prep) allowed(clientID string, readsAll bool, sub subject, body []byte,
 	}
 	// decide reports a decision that comes after p.ctx ended as ended.
 	ok, fail, returned, refused := within(s, &s.decisionGate, clientID, p.ctx, "Config.Authorizer", func() bool {
-		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd)
+		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd, p.report)
 	})
 	switch {
 	case refused:
 		s.stats.undecided.Add(1)
 		return false
 	case fail != nil:
-		s.logger.Report(fail)
+		p.report(fail)
 		return false
 	case !returned:
 		s.stats.abandoned.Add(1)
@@ -175,7 +230,7 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 		return s.store.Subscriptions().List(ctx, storage.SubscriptionFilter{})
 	})
 	if err != nil {
-		s.logNotify(sub, err)
+		p.logNotify(sub, err)
 		return
 	}
 	// Granted targets, per VEN client that subscribes.
@@ -201,7 +256,7 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 				granted, ok := grants[rec.ClientID]
 				if !ok {
 					if granted, err = p.granted(rec.ClientID); err != nil {
-						s.logNotify(sub, err)
+						p.logNotify(sub, err)
 						continue
 					}
 					grants[rec.ClientID] = granted
@@ -220,7 +275,7 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 			ObjectType: sub.kind, Operation: op, Object: sub.object(shown), Targets: shown,
 		})
 		if err != nil {
-			s.logNotify(sub, err)
+			p.logNotify(sub, err)
 			continue
 		}
 		// One request per callback, and one message to the WebSocket, even
