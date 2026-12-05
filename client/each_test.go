@@ -36,7 +36,10 @@ func TestEach(t *testing.T) {
 	if got != 120 {
 		t.Errorf("%d items, want 120", got)
 	}
-	for range client.Each(context.Background(), pages(120, false)) {
+	for _, err := range client.Each(context.Background(), pages(120, false)) {
+		if err != nil {
+			t.Fatal(err)
+		}
 		break
 	}
 	var last error

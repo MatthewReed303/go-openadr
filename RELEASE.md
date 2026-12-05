@@ -78,7 +78,7 @@ No exported identifier changes or goes; the API changes are additions (see Added
 ### Verification
 
 - `make check`.
-- gorelease against v0.11.0: to be filled in
+- gorelease against v0.11.0: compatible changes only (the additions above in `discovery`, `notification/mqtt`, `notification/webhook`, `notification/websocket` and `server`); v0.12.0 is a valid semantic version
 
 ---
 
