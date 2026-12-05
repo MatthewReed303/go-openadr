@@ -365,15 +365,72 @@ func (r *rotating) Invalidate(string) {
 	}
 }
 
-// A client that does not read is disconnected rather than left behind, and
-// a subscriber that is disconnected connects again.
+// A client that does not read is disconnected rather than left behind; it
+// missed notifications, and is told again once it connects again.
 func TestWebSocketSlowClientAndReconnect(t *testing.T) {
 	ctx := context.Background()
 	vtn := start(t, options{websocket: &server.WebSocketConfig{Queue: 4}})
 	if _, err := vtn.VEN1.CreateSubscription(ctx, openadr.Subscription{ClientName: "ven-1", ObjectOperations: bySocket(openadr.ObjectProgram)}); err != nil {
 		t.Fatal(err)
 	}
+	stream, err := vtn.VEN1.NotificationStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
 
+	// Far more than the queue holds and the connection buffers, while the
+	// client reads nothing.
+	createMany(t, vtn, 600)
+	read := 0
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+		read++
+	}
+	// It missed notifications, which is what being disconnected means...
+	if read >= 600 {
+		t.Errorf("a client that did not read was told everything")
+	}
+	// ...and it is told again once it connects again.
+	again, err := vtn.VEN1.NotificationStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = again.Close() }()
+	created := mustProgram(t, vtn.BL, openadr.Program{Name: "after the reconnect"})
+	n, err := again.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := n.Object.(openadr.Program); !ok || got.ID != created.ID {
+		t.Errorf("after the reconnect: %+v", n.Object)
+	}
+}
+
+// createMany creates n programs of some size.
+func createMany(t *testing.T, vtn *stack, n int) {
+	t.Helper()
+	big := strings.Repeat("x", 100)
+	for i := range n {
+		descriptions := make([]openadr.ProgramDescription, 50)
+		for j := range descriptions {
+			descriptions[j].URL = "https://example.com/" + big
+		}
+		mustProgram(t, vtn.BL, openadr.Program{Name: "program-" + string(rune('a'+i%26)) + big[:i%90] + string(rune('a'+i/26)), Descriptions: descriptions})
+	}
+}
+
+// A Subscriber whose Notify is stuck goes on reading, so the VTN does not
+// disconnect it: what does not fit its queue is dropped and counted, and
+// what comes once Notify returns is delivered on the same connection.
+func TestWebSocketSubscriberStuckNotifyKeepsConnection(t *testing.T) {
+	ctx := context.Background()
+	vtn := start(t, options{websocket: &server.WebSocketConfig{Queue: 4}})
+	if _, err := vtn.VEN1.CreateSubscription(ctx, openadr.Subscription{ClientName: "ven-1", ObjectOperations: bySocket(openadr.ObjectProgram)}); err != nil {
+		t.Fatal(err)
+	}
 	block := make(chan struct{})
 	received := make(chan openadr.Notification, 1024)
 	sub, err := websocket.NewSubscriber(websocket.SubscriberConfig{
@@ -385,6 +442,7 @@ func TestWebSocketSlowClientAndReconnect(t *testing.T) {
 			}
 			received <- n
 		},
+		Queue:   16,
 		Backoff: 20 * time.Millisecond,
 	})
 	if err != nil {
@@ -394,50 +452,25 @@ func TestWebSocketSlowClientAndReconnect(t *testing.T) {
 	if err := sub.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	// Far more than the queue holds and the connection buffers, while the
-	// client is stuck in its handler.
-	big := strings.Repeat("x", 100)
-	for i := range 600 {
-		descriptions := make([]openadr.ProgramDescription, 50)
-		for j := range descriptions {
-			descriptions[j].URL = "https://example.com/" + big
-		}
-		mustProgram(t, vtn.BL, openadr.Program{Name: "program-" + string(rune('a'+i%26)) + big[:i%90] + string(rune('a'+i/26)), Descriptions: descriptions})
+	createMany(t, vtn, 600)
+	eventually(t, "every notification read", func() bool { return sub.Stats().Received == 600 })
+	if st := sub.Stats(); st.Dropped == 0 || st.Dropped > 600-16 {
+		t.Errorf("Stats %+v: want what did not fit the queue dropped", st)
 	}
 	close(block)
-	eventually(t, "the subscriber connected again", func() bool { return sub.Sessions() >= 2 })
-	readyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := sub.Ready(readyCtx); err != nil {
-		t.Fatal(err)
-	}
-	// It missed notifications, which is what being disconnected means...
-	missed := 600 - len(received)
-	for len(received) > 0 {
-		<-received
-	}
-	if missed <= 0 {
-		t.Errorf("a client that did not read was told everything")
-	}
-	// ...and it is told again from here on.
-	created := mustProgram(t, vtn.BL, openadr.Program{Name: "after the reconnect"})
-	select {
-	case n := <-received:
-		if got, ok := n.Object.(openadr.Program); !ok || got.ID != created.ID {
-			// Late arrivals from before are possible; look further.
-			eventually(t, "the program after the reconnect arrived", func() bool {
-				select {
-				case n := <-received:
-					got, ok := n.Object.(openadr.Program)
-					return ok && got.ID == created.ID
-				default:
-					return false
-				}
-			})
+	created := mustProgram(t, vtn.BL, openadr.Program{Name: "after"})
+	timeout := time.After(30 * time.Second)
+	for arrived := false; !arrived; {
+		select {
+		case n := <-received:
+			got, ok := n.Object.(openadr.Program)
+			arrived = ok && got.ID == created.ID
+		case <-timeout:
+			t.Fatalf("the program after did not arrive: %+v, %d sessions", sub.Stats(), sub.Sessions())
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("nothing arrived after the reconnect")
+	}
+	if n := sub.Sessions(); n != 1 {
+		t.Errorf("%d sessions: the VTN disconnected a subscriber that read", n)
 	}
 }
 

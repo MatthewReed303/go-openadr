@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,9 +47,12 @@ func TestPublisherAndSubscriber(t *testing.T) {
 	defer broker.Close()
 	login := Broker{URL: broker.URL(), Username: "u", Password: "p", Backoff: 10 * time.Millisecond}
 
-	var logged bytes.Buffer
+	var (
+		logged bytes.Buffer
+		mu     sync.Mutex
+	)
 	got := make(chan string, 16)
-	sub, err := NewSubscriber(SubscriberConfig{Broker: login, Topics: []string{"events/+"}, Logger: slog.New(slog.NewTextHandler(&logged, nil)),
+	sub, err := NewSubscriber(SubscriberConfig{Broker: login, Topics: []string{"events/+"}, Logger: slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, w: &logged}, nil)),
 		Notify: func(_ context.Context, topic string, n openadr.Notification) {
 			got <- topic + " " + string(n.Operation) + " " + n.Object.(openadr.Event).Name
 		}})
@@ -74,8 +78,15 @@ func TestPublisherAndSubscriber(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the notification did not arrive")
 	}
-	if !strings.Contains(logged.String(), "not a notification") {
-		t.Errorf("the undecodable message was not logged: %s", logged.String())
+	// The entry is made on the goroutine of the Logger, apart from Notify.
+	if err := sub.obs.flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	log := logged.String()
+	mu.Unlock()
+	if !strings.Contains(log, "not a notification") {
+		t.Errorf("the undecodable message was not logged: %s", log)
 	}
 
 	if err := pub.Close(ctx); err != nil {

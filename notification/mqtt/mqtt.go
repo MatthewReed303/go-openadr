@@ -25,6 +25,7 @@ import (
 	"github.com/otfabric/go-openadr/internal/backoff"
 	"github.com/otfabric/go-openadr/internal/goid"
 	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/lane"
 	imqtt "github.com/otfabric/go-openadr/internal/mqtt"
 	v310 "github.com/otfabric/go-openadr/internal/wire/v310"
 )
@@ -51,8 +52,13 @@ type Broker struct {
 }
 
 func (b Broker) options() imqtt.Options {
-	return imqtt.Options{ClientID: b.ClientID, Username: b.Username, Password: b.Password, TLS: b.TLS}
+	return imqtt.Options{ClientID: b.ClientID, Username: b.Username, Password: b.Password, TLS: b.TLS,
+		KeepAlive: time.Duration(keepAlive.Load())}
 }
+
+// keepAlive is the keep-alive period of new connections, that of package
+// internal/mqtt when zero; tests shorten it.
+var keepAlive atomic.Int64
 
 // firstWait is the wait before a second attempt to connect.
 func (b Broker) firstWait() time.Duration {
@@ -121,12 +127,17 @@ func (b Broker) connect(stop <-chan struct{}, o imqtt.Options, report func(error
 }
 
 // Metrics receives a callback for what a Publisher or a Subscriber does.
-// A Publisher calls OnPublished and OnDropped, a Subscriber OnReceived,
-// and both the two about the connection. The callbacks run on the
-// goroutines of the Publisher or Subscriber, or for OnDropped on the
-// caller's of Publish, and must not block. They run without a lock of the
-// Publisher or Subscriber held, but OnReceived, which runs as Notify does:
-// one at a time, and a Close on another goroutine waits for it.
+// A Publisher calls OnPublished and OnDropped, a Subscriber OnReceived and
+// OnDropped, and both the two about the connection.
+//
+// The callbacks never run on a goroutine that publishes or reads a
+// connection, nor on the caller's of Publish. OnReceived runs on the
+// goroutine that calls Notify, just before it. The others are handed to a
+// goroutine of their own, one at a time and in order, and nothing waits
+// for them: up to 256 may wait, and those that come while 256 do are not
+// made, and are counted (ObservationsDropped of Stats). So it is for the
+// entries of the Logger. A callback that blocks holds up the callbacks and
+// entries after it, and nothing else; it should still return soon.
 // Implementations must be safe for concurrent use.
 //
 // A callback that does not return normally is logged at error level, as
@@ -135,7 +146,7 @@ func (b Broker) connect(stop <-chan struct{}, o imqtt.Options, report func(error
 // returned. So is the handler of the Logger, which loses that entry.
 type Metrics interface {
 	// OnConnected is called when a connection to the broker is made, and,
-	// for a Subscriber, the subscriptions with it.
+	// for a Subscriber, the subscriptions with it; Ready waits for it.
 	OnConnected()
 	// OnDisconnected is called when a connection is lost or given up, with
 	// the reason.
@@ -143,15 +154,16 @@ type Metrics interface {
 	// OnPublished is called when the broker has confirmed a notification.
 	OnPublished()
 	// OnDropped is called when a notification is not queued, because the
-	// queue is full: the broker has been away for too long. It is also
-	// called for a notification that MQTT cannot carry, a topic with a
+	// queue is full: for a Publisher, the broker has been away for too
+	// long; for a Subscriber, Notify has fallen behind. It is also called
+	// for a notification that a Publisher cannot send, a topic with a
 	// wildcard or NUL or a topic or body too long, which is dropped
 	// instead of sent again.
 	OnDropped()
 	// OnReceived is called for every notification a Subscriber hands to
-	// its Notify function, before it does. A notification is not handed
-	// to Notify when the Subscriber was closed meanwhile, by OnReceived
-	// for one.
+	// its Notify function, before it does, on the goroutine of Notify. A
+	// notification is not handed to Notify when the Subscriber was closed
+	// meanwhile, by OnReceived for one.
 	OnReceived()
 }
 
@@ -163,26 +175,75 @@ type LateAckMetrics interface {
 	// UNSUBACK) of a packet identifier that no request of the connection
 	// waits for: the answer to a publish or a subscription that was given
 	// up on, which came after all, or one that answers nothing. It is
-	// dropped, and completes no other request. OnLateAck runs on the
-	// goroutine that reads the connection. Like the other callbacks it must
-	// not block, and one that does not return normally is logged in the
-	// same way.
+	// dropped, and completes no other request. OnLateAck is handed over as
+	// the other callbacks are, not called on the goroutine that reads the
+	// connection; one that does not return normally is logged in the same
+	// way.
 	OnLateAck()
 }
 
-// lateAck returns the OnLateAck of m, called through log, or nil when m has
-// none. enter, when not nil, is called first and the function it returns
-// after.
-func lateAck(log guard.Logger, m Metrics, enter func() (leave func())) func() {
-	late, ok := m.(LateAckMetrics)
-	if !ok {
-		return nil
+// observations is the most Metrics callbacks and log entries that wait.
+const observations = 256
+
+// observer hands the Metrics callbacks and the entries of the Logger of a
+// Publisher or a Subscriber to a lane: the goroutines that publish and
+// read hand them over and go on.
+type observer struct {
+	lane *lane.Lane
+	log  guard.Logger
+	m    Metrics
+	// in is the goroutine of lane while it is in a callback: a Close there
+	// does not wait for the lane.
+	in goid.Set
+}
+
+func newObserver(log guard.Logger, m Metrics) *observer {
+	return &observer{lane: lane.New(observations, log), log: log, m: m}
+}
+
+// post hands f to the lane; dropped and counted when the lane is full. A
+// failure of f is reported in the same call, so that a Flush or Close of
+// the lane covers the report too.
+func (o *observer) post(callback string, f func()) {
+	o.lane.Post(callback, func() {
+		defer o.in.Enter()()
+		o.log.Report(guard.Try(callback, f))
+	})
+}
+
+// metric hands a callback of the Metrics over, when there are any.
+func (o *observer) metric(callback string, f func(Metrics)) {
+	if m := o.m; m != nil {
+		o.post(callback, func() { f(m) })
 	}
+}
+
+// warn hands a log entry over, when there is a Logger.
+func (o *observer) warn(msg string, attrs ...any) {
+	if o.log.Active() {
+		o.post("Logger", func() { o.log.Warn(msg, attrs...) })
+	}
+}
+
+// report hands the report of a callback that did not return normally over.
+func (o *observer) report(fail *guard.Failure) {
+	if fail != nil && o.log.Active() {
+		o.post("Logger", func() { o.log.Report(fail) })
+	}
+}
+
+// flush waits until what was handed over has been called, or ctx ends.
+func (o *observer) flush(ctx context.Context) error { return o.lane.Flush(ctx) }
+
+// lateAck is the OnLateAck of a connection: it counts, and hands the
+// OnLateAck of the Metrics over when they have one.
+func (o *observer) lateAck(count *atomic.Uint64) func() {
+	late, _ := o.m.(LateAckMetrics)
 	return func() {
-		if enter != nil {
-			defer enter()()
+		count.Add(1)
+		if late != nil {
+			o.post("Metrics.OnLateAck", late.OnLateAck)
 		}
-		log.Call("Metrics.OnLateAck", late.OnLateAck)
 	}
 }
 
@@ -198,6 +259,32 @@ type PublisherConfig struct {
 	// Metrics receives a callback for what happens; see Metrics. Nil
 	// disables them.
 	Metrics Metrics
+}
+
+// PublisherStats are counts of what a Publisher did and did not do, kept by
+// the Publisher whether or not it has Metrics.
+type PublisherStats struct {
+	// Published counts the notifications the broker has confirmed.
+	Published uint64
+	// Dropped counts the notifications not queued because the queue was
+	// full, and those MQTT cannot carry (see Metrics.OnDropped).
+	Dropped uint64
+	// Discarded counts the notifications given up when the context of Close
+	// ended: those still queued, and one waiting for its acknowledgement.
+	Discarded uint64
+	// LateAcks counts the acknowledgements nothing waited for (see
+	// LateAckMetrics).
+	LateAcks uint64
+	// ObservationsDropped counts the Metrics callbacks and log entries not
+	// made because 256 were waiting, or because the Publisher was closed.
+	ObservationsDropped uint64
+	// ObservationsDiscarded counts those given up when the context of
+	// Close ended.
+	ObservationsDiscarded uint64
+	// AbandonedCallbacks is 1 while a Metrics callback or an entry of the
+	// Logger that was in progress when the context of Close ended has not
+	// returned, 0 otherwise.
+	AbandonedCallbacks uint64
 }
 
 // Publisher sends notifications to a broker, in the order they were given,
@@ -221,22 +308,18 @@ type Publisher struct {
 	// running bounds what run waits for; Close ends it, with stop. It is a
 	// pointer so that Publisher stays comparable.
 	running *runContext
-	// calls counts run, and a reader of a connection in OnLateAck, while
-	// they are in a callback: a Close that ran out of time abandons them.
-	// A pointer, as running.
-	calls *guard.Calls
-	// waitedFor are the goroutines Close waits for: that of run, and one
-	// that reads a connection while it is in OnLateAck, which run may wait
-	// for. A Close on one of them does not wait. A pointer, as running.
-	waitedFor *goid.Set
-
-	// current is the message being published, which a run that takes over
-	// from one a callback ended publishes first. Only the run goroutine
-	// uses it.
-	current *message
+	// obs runs the Metrics callbacks and the Logger's entries. A pointer,
+	// as running.
+	obs *observer
+	// counts are what Stats returns. A pointer, as running.
+	counts *publisherCounts
 
 	mu     sync.Mutex
 	closed bool
+}
+
+type publisherCounts struct {
+	published, dropped, discarded, lateAcks atomic.Uint64
 }
 
 type message struct {
@@ -253,8 +336,9 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	if cfg.Queue <= 0 {
 		cfg.Queue = 1024
 	}
-	p := &Publisher{cfg: cfg, log: guard.NewLogger(cfg.Logger, "mqtt"), queue: make(chan message, cfg.Queue), stop: make(chan struct{}), done: make(chan struct{}),
-		waitedFor: &goid.Set{}, calls: &guard.Calls{}}
+	log := guard.NewLogger(cfg.Logger, "mqtt")
+	p := &Publisher{cfg: cfg, log: log, queue: make(chan message, cfg.Queue), stop: make(chan struct{}), done: make(chan struct{}),
+		obs: newObserver(log, cfg.Metrics), counts: &publisherCounts{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.running = &runContext{ctx: ctx, cancel: cancel}
 	go p.run()
@@ -266,15 +350,14 @@ func checkURL(uri string) error {
 	return err
 }
 
-// Publish queues a notification for a topic and returns at once.
+// Publish queues a notification for a topic and returns at once. A
+// notification for a full queue is dropped: counted, logged and reported
+// to OnDropped, none of which Publish waits for.
 func (p *Publisher) Publish(topic string, body []byte) {
 	if !p.enqueue(message{topic: topic, body: body}) {
-		// Reported once the lock is released: a Logger or Metrics that
-		// is slow holds up this call and no other.
-		// On the caller's goroutine, which Close does not wait for: not
-		// marked in p.calls.
-		p.log.Warn("mqtt: queue full, notification dropped", slog.String("topic", topic))
-		metric(p.log, p.cfg.Metrics, "Metrics.OnDropped", Metrics.OnDropped)
+		p.counts.dropped.Add(1)
+		p.obs.warn("mqtt: queue full, notification dropped", slog.String("topic", clip(topic)))
+		p.obs.metric("Metrics.OnDropped", Metrics.OnDropped)
 	}
 }
 
@@ -294,23 +377,37 @@ func (p *Publisher) enqueue(m message) bool {
 	}
 }
 
+// Stats returns what the Publisher has done and not done so far.
+func (p *Publisher) Stats() PublisherStats {
+	o := p.obs.lane.Stats()
+	return PublisherStats{
+		Published:             p.counts.published.Load(),
+		Dropped:               p.counts.dropped.Load(),
+		Discarded:             p.counts.discarded.Load(),
+		LateAcks:              p.counts.lateAcks.Load(),
+		ObservationsDropped:   o.Dropped,
+		ObservationsDiscarded: o.Discarded,
+		AbandonedCallbacks:    o.Abandoned,
+	}
+}
+
 // Close stops accepting notifications and waits until those that are queued
 // have reached the broker, or until ctx ends, whichever is first. When ctx
 // ends first, what is queued and a PUBLISH waiting for its acknowledgement
-// are given up, and Close returns ctx.Err() once the Publisher has stopped
-// or is held by a callback of the application (the Metrics, the Logger's
-// handler). Close does not wait for such a callback: it is abandoned, and
-// the Publisher, once it returns, publishes nothing more and stops. It may
-// be called more than once and from several goroutines at the same time;
-// each call waits in the same way.
+// are given up and counted (Discarded of Stats), and the Publisher stops:
+// what it waits for then is its own code, bounded by the time it takes to
+// close a connection. Then Close waits, until ctx ends, for the Metrics
+// callbacks and log entries handed over before; those still waiting when ctx
+// has ended are discarded, and one in progress is abandoned (see Stats).
+// Close returns ctx.Err() when ctx ended first, and nil otherwise. It may be
+// called more than once and from several goroutines at the same time; each
+// call waits in the same way.
 //
 // Close may also be called from the Metrics callbacks and the Logger's
-// handler. On a goroutine of the Publisher, which it would wait for, it does
-// not wait: it stops accepting notifications and returns nil at once, and
-// the Publisher goes on, once that callback has returned, until what is
-// queued has reached the broker or ctx has ended, as it does for a Close on
-// another goroutine. OnDropped for a full queue, and its log entry, run on
-// the goroutine that called Publish: a Close there waits.
+// handler. There it does not wait: it stops accepting notifications and
+// returns nil at once, and the Publisher goes on until what is queued has
+// reached the broker or ctx has ended, as it does for a Close on another
+// goroutine.
 func (p *Publisher) Close(ctx context.Context) error {
 	p.mu.Lock()
 	if !p.closed {
@@ -318,7 +415,7 @@ func (p *Publisher) Close(ctx context.Context) error {
 		close(p.queue)
 	}
 	p.mu.Unlock()
-	if p.waitedFor.Has() {
+	if p.obs.in.Has() {
 		go func() { _ = p.wait(ctx) }()
 		return nil
 	}
@@ -327,85 +424,56 @@ func (p *Publisher) Close(ctx context.Context) error {
 
 // wait waits until run has ended, or until ctx ends: then what is queued,
 // and a PUBLISH waiting for its acknowledgement, are given up, and it waits
-// for run only while neither run nor a reader that run waits for is in a
-// callback (the Metrics, the Logger's handler). It returns ctx.Err() once
-// run has ended or is held by a callback; that callback is abandoned: run
-// ends once it has returned, and publishes nothing more.
+// for run, which runs no code of the application and ends promptly. Then it
+// closes the lane of the Metrics within ctx.
 func (p *Publisher) wait(ctx context.Context) error {
 	select {
 	case <-p.done:
-		return nil
 	case <-ctx.Done():
+		p.stopOnce.Do(func() {
+			close(p.stop)
+			p.running.cancel()
+		})
+		<-p.done
 	}
-	p.stopOnce.Do(func() {
-		close(p.stop)
-		p.running.cancel()
-	})
-	for {
-		in, entered := p.calls.In()
-		if in > 0 {
-			return ctx.Err()
-		}
-		select {
-		case <-p.done:
-			return ctx.Err()
-		case <-entered:
-		}
+	if err := p.obs.lane.Close(ctx); err != nil {
+		return err
 	}
+	return ctx.Err()
 }
 
-func (p *Publisher) warn(msg string, attrs ...any) {
-	if p.log.Active() {
-		defer p.calls.Enter()()
-	}
-	p.log.Warn(msg, attrs...)
-}
-
-// metric calls a callback of the Metrics on run, as metric does, marked
-// in p.calls.
-func (p *Publisher) metric(callback string, f func(Metrics)) {
-	if p.cfg.Metrics != nil {
-		defer p.calls.Enter()()
-	}
-	metric(p.log, p.cfg.Metrics, callback, f)
-}
-
-// metric calls a callback of m, when there is an m, through log.
-func metric(log guard.Logger, m Metrics, callback string, f func(Metrics)) {
-	if m != nil {
-		log.Call(callback, func() { f(m) })
-	}
-}
-
-// run publishes what is queued until the Publisher is closed. A callback
-// that ends its goroutine with runtime.Goexit (the Metrics, the Logger's
-// handler) ends the connection it was on, and a new goroutine takes over
-// with the message that was being published.
+// run publishes what is queued until the Publisher is closed.
 func (p *Publisher) run() {
-	normal := false
 	defer func() {
-		if !normal {
-			go p.run()
-			return
-		}
 		p.running.cancel()
 		close(p.done)
 	}()
 	p.publishAll()
-	normal = true
 }
 
 func (p *Publisher) publishAll() {
-	defer p.waitedFor.Enter()()
 	o := p.cfg.options()
-	o.OnLateAck = lateAck(p.log, p.cfg.Metrics, func() func() {
-		leave, out := p.waitedFor.Enter(), p.calls.Enter()
-		return func() { out(); leave() }
-	})
-	var conn *imqtt.Conn
+	o.OnLateAck = p.obs.lateAck(&p.counts.lateAcks)
+	var (
+		conn *imqtt.Conn
+		// current is the message being published.
+		current *message
+	)
 	defer func() {
 		if conn != nil {
 			_ = conn.Close()
+		}
+		select {
+		case <-p.stop:
+			// Close gave up: what was not sent is counted. Close closed
+			// the queue before stop.
+			if current != nil {
+				p.counts.discarded.Add(1)
+			}
+			for range p.queue {
+				p.counts.discarded.Add(1)
+			}
+		default:
 		}
 	}()
 	// wait is the pause after a connection that took a message and lost
@@ -415,51 +483,48 @@ func (p *Publisher) publishAll() {
 	for {
 		select {
 		case <-p.stop:
-			// Close gave up, and may have returned while a callback held
-			// run: nothing more is published.
 			return
 		default:
 		}
-		if p.current == nil {
-			m, ok := <-p.queue
-			if !ok {
-				return
-			}
-			p.current = &m
+		m, ok := <-p.queue
+		if !ok {
+			return
 		}
-		m := *p.current
+		current = &m
 		// Until the broker has it: a message that failed is sent again on
 		// the next connection, before anything that came after it.
 		for {
 			if conn == nil {
 				conn = p.cfg.connect(p.stop, o, func(err error) {
-					p.warn("mqtt: cannot connect to the broker", slog.Any("error", err))
+					p.obs.warn("mqtt: cannot connect to the broker", slog.Any("error", err))
 				})
 				if conn == nil {
 					return // closed while the broker was away
 				}
-				p.metric("Metrics.OnConnected", Metrics.OnConnected)
+				p.obs.metric("Metrics.OnConnected", Metrics.OnConnected)
 			}
 			ctx, cancel := context.WithTimeout(p.running.ctx, 30*time.Second)
 			err := conn.Publish(ctx, m.topic, m.body)
 			cancel()
 			if err == nil {
-				p.metric("Metrics.OnPublished", Metrics.OnPublished)
+				p.counts.published.Add(1)
+				p.obs.metric("Metrics.OnPublished", Metrics.OnPublished)
 				wait = p.cfg.firstWait()
 				break
 			}
 			if errors.Is(err, imqtt.ErrTopic) || errors.Is(err, imqtt.ErrTooLong) {
 				// Fails on every connection: sending it again would hold
 				// up the queue for ever. The connection is not affected.
-				p.warn("mqtt: notification cannot be published, dropped", slog.String("topic", clip(m.topic)), slog.String("error", clip(err.Error())))
-				p.metric("Metrics.OnDropped", Metrics.OnDropped)
+				p.counts.dropped.Add(1)
+				p.obs.warn("mqtt: notification cannot be published, dropped", slog.String("topic", clip(m.topic)), slog.String("error", clip(err.Error())))
+				p.obs.metric("Metrics.OnDropped", Metrics.OnDropped)
 				break
 			}
 			if p.running.ctx.Err() != nil {
 				return // Close gave up on it; the connection is closed on the way out
 			}
-			p.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
-			p.warn("mqtt: publishing failed, reconnecting", slog.String("topic", m.topic), slog.Any("error", err))
+			p.obs.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
+			p.obs.warn("mqtt: publishing failed, reconnecting", slog.String("topic", clip(m.topic)), slog.Any("error", err))
 			_ = conn.Close()
 			conn = nil
 			if !pause(p.stop, wait) {
@@ -467,7 +532,7 @@ func (p *Publisher) publishAll() {
 			}
 			wait = nextWait(wait)
 		}
-		p.current = nil
+		current = nil
 	}
 }
 
@@ -502,13 +567,20 @@ type SubscriberConfig struct {
 	// Required.
 	Topics []string
 	// Notify is called for each notification, one at a time, in the order
-	// the broker delivers them. Required. It should return soon: nothing
-	// else is received meanwhile. It may call Close (see Close). A Notify
-	// that does not return normally is logged at error level, as
-	// "mqtt: callback did not return normally" with the fields callback,
-	// value and stack; the message is acknowledged and the Subscriber
-	// goes on with the next.
+	// the broker delivers them, on a goroutine of the Subscriber that does
+	// not read the connection. Required. It should return soon: what
+	// arrives meanwhile waits in a queue (see Queue). It may call Close
+	// (see Close). A Notify that does not return normally is logged at
+	// error level, as "mqtt: callback did not return normally" with the
+	// fields callback, value and stack, and the Subscriber goes on with the
+	// next.
 	Notify func(ctx context.Context, topic string, n openadr.Notification)
+	// Queue is the number of received notifications that may wait for
+	// Notify; 256 when zero. A notification is acknowledged to the broker
+	// when it is queued. One that arrives while the queue is full is
+	// dropped: counted (Dropped of Stats), logged and reported to
+	// Metrics.OnDropped.
+	Queue int
 	// Logger receives connection failures and messages that are not
 	// notifications. Nil disables logging.
 	Logger *slog.Logger
@@ -516,6 +588,38 @@ type SubscriberConfig struct {
 	// disables them.
 	Metrics Metrics
 }
+
+// SubscriberStats are counts of what a Subscriber did and did not do, kept
+// by the Subscriber whether or not it has Metrics.
+type SubscriberStats struct {
+	// Received counts the notifications received from the broker.
+	Received uint64
+	// Delivered counts the notifications handed to Notify.
+	Delivered uint64
+	// Dropped counts the notifications not queued because Queue were
+	// waiting.
+	Dropped uint64
+	// Discarded counts the notifications received and not handed to Notify
+	// because the Subscriber was closed.
+	Discarded uint64
+	// LateAcks counts the acknowledgements nothing waited for (see
+	// LateAckMetrics).
+	LateAcks uint64
+	// ObservationsDropped counts the Metrics callbacks and log entries not
+	// made because 256 were waiting, or because the Subscriber was closed.
+	ObservationsDropped uint64
+	// ObservationsDiscarded counts those given up when Close ran out of
+	// time.
+	ObservationsDiscarded uint64
+	// AbandonedCallbacks counts the calls of the application (Notify, a
+	// Metrics callback, an entry of the Logger) that were in progress when
+	// Close ran out of time and have not returned: at most one Notify and
+	// one other.
+	AbandonedCallbacks uint64
+}
+
+// closeBound is how long Close waits.
+const closeBound = 5 * time.Second
 
 // Subscriber receives the notifications a VTN publishes on a broker. It
 // keeps the connection up: when it is lost, it connects and subscribes
@@ -531,16 +635,23 @@ type Subscriber struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
+	// ctx is that of Notify, ended by Close.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu        sync.Mutex
 	connected chan struct{} // closed while subscribed
 	sessions  int
 
-	// calling is held while Notify runs, so that Close can wait for it.
-	calling sync.Mutex
-	// runner is the goroutine of run, and notifying the one in Notify
-	// (0 when none): a Close called on one of them does not wait for it.
-	runner, notifying atomic.Uint64
+	// deliveries calls Notify, one notification at a time.
+	deliveries *lane.Lane
+	// notifying is the goroutine of deliveries while it delivers: a Close
+	// there does not wait for it.
+	notifying goid.Set
+	// obs runs the other callbacks and the Logger's entries.
+	obs *observer
+
+	received, delivered, dropped, discarded, lateAcks atomic.Uint64
 }
 
 var codec = v310.Codec()
@@ -568,14 +679,30 @@ func newSubscriber(cfg SubscriberConfig) (*Subscriber, error) {
 	if cfg.Notify == nil {
 		return nil, errors.New("mqtt: a Subscriber needs Notify")
 	}
-	s := &Subscriber{cfg: cfg, log: guard.NewLogger(cfg.Logger, "mqtt"), stop: make(chan struct{}), done: make(chan struct{}), connected: make(chan struct{})}
+	if cfg.Queue <= 0 {
+		cfg.Queue = 256
+	}
+	log := guard.NewLogger(cfg.Logger, "mqtt")
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Subscriber{cfg: cfg, log: log, stop: make(chan struct{}), done: make(chan struct{}), connected: make(chan struct{}),
+		ctx: ctx, cancel: cancel, deliveries: lane.New(cfg.Queue, log), obs: newObserver(log, cfg.Metrics)}
 	go s.run()
 	return s, nil
 }
 
 // Ready waits until the Subscriber is connected and subscribed: from then
-// on, what the VTN publishes is received.
+// on, what the VTN publishes is received. It also waits, within ctx, until
+// the Metrics callbacks handed over before, OnConnected for that connection
+// among them, have been called: whoever is told the Subscriber is ready
+// finds it in the metrics.
 func (s *Subscriber) Ready(ctx context.Context) error {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	return s.obs.flush(ctx)
+}
+
+func (s *Subscriber) ready(ctx context.Context) error {
 	closed := fmt.Errorf("%w: the MQTT subscriber", openadr.ErrClosed)
 	select {
 	case <-s.done:
@@ -604,38 +731,82 @@ func (s *Subscriber) Sessions() int {
 	return s.sessions
 }
 
-// Close disconnects and stops the Subscriber, and returns when it has
-// stopped and a Notify in progress has returned. Notify is not called after
-// Close has returned.
-//
-// Close may be called more than once, from several goroutines at the same
-// time, and from Notify, the Metrics callbacks and the Logger's handler.
-// From one of those it does not wait for the callback it is called from,
-// which goes on until it returns. Called from Notify, OnReceived or
-// OnLateAck, it returns when the rest of the Subscriber has stopped.
-// Called from OnConnected, OnDisconnected or the Logger's handler, it may
-// return before that: the Subscriber stops once that callback has
-// returned, and a Notify in progress goes on until it returns. In every case no Notify
-// begins after Close has returned. A goroutine that Notify waits for is not
-// Notify: a Close there waits for Notify, which must not wait for it.
+// Stats returns what the Subscriber has done and not done so far.
+func (s *Subscriber) Stats() SubscriberStats {
+	d, o := s.deliveries.Stats(), s.obs.lane.Stats()
+	return SubscriberStats{
+		Received:              s.received.Load(),
+		Delivered:             s.delivered.Load(),
+		Dropped:               s.dropped.Load(),
+		Discarded:             s.discarded.Load() + d.Discarded,
+		LateAcks:              s.lateAcks.Load(),
+		ObservationsDropped:   o.Dropped,
+		ObservationsDiscarded: o.Discarded,
+		AbandonedCallbacks:    d.Abandoned + o.Abandoned,
+	}
+}
+
+// Close is Shutdown with a context that ends after 5 seconds.
 func (s *Subscriber) Close() error {
-	s.stopOnce.Do(func() { close(s.stop) })
-	me := goid.ID()
-	if me != 0 && me == s.runner.Load() {
-		// A callback on the goroutine that Close would wait for: it stops
-		// when the callback has returned. A Notify in progress is not
-		// waited for either: it may call Close, which waits for this
-		// goroutine.
-		return nil
+	ctx, cancel := context.WithTimeout(context.Background(), closeBound)
+	defer cancel()
+	return s.Shutdown(ctx)
+}
+
+// Shutdown disconnects and stops the Subscriber, ends the context of
+// Notify, and waits until it has stopped and a Notify in progress has
+// returned, or until ctx ends. Notifications that were received and not
+// yet handed to Notify are not: they are counted (Discarded of Stats). It
+// then waits, until ctx ends, for the Metrics callbacks and log entries
+// handed over before; those still waiting when ctx has ended are
+// discarded. When ctx ends first, a Notify or other callback in progress is
+// abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err();
+// what the Subscriber itself does to stop is its own code, which ends
+// promptly. No Notify begins after Shutdown has returned.
+//
+// Shutdown and Close may be called more than once, from several goroutines
+// at the same time, and from Notify, the Metrics callbacks and the
+// Logger's handler. From one of those they do not wait for the callbacks
+// of the Subscriber, the one they are called from included: they return
+// when the Subscriber has stopped receiving, and the callbacks still
+// handed over run once the one in progress has returned.
+func (s *Subscriber) Shutdown(ctx context.Context) error {
+	s.stopOnce.Do(func() {
+		close(s.stop)
+		s.cancel()
+	})
+	var err error
+	select {
+	case <-s.done:
+	default:
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
 	}
-	<-s.done
-	if me == 0 || me != s.notifying.Load() {
-		// A call to Notify that had begun is over when this lock is had,
-		// unless Close is called from it.
-		s.calling.Lock()
-		defer s.calling.Unlock()
+	if s.notifying.Has() || s.obs.in.Has() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), closeBound)
+			defer cancel()
+			_ = s.closeLanes(ctx)
+		}()
+		return err
 	}
-	return nil
+	if e := s.closeLanes(ctx); err == nil {
+		err = e
+	}
+	return err
+}
+
+// closeLanes closes the lane of Notify and that of the other callbacks
+// within ctx.
+func (s *Subscriber) closeLanes(ctx context.Context) error {
+	err := s.deliveries.Close(ctx)
+	if e := s.obs.lane.Close(ctx); err == nil {
+		err = e
+	}
+	return err
 }
 
 // stopped reports whether Close has been called.
@@ -648,77 +819,60 @@ func (s *Subscriber) stopped() bool {
 	}
 }
 
-func (s *Subscriber) warn(msg string, attrs ...any) {
-	s.log.Warn(msg, attrs...)
-}
-
-// deliver hands n to OnReceived and Notify. What does not return normally
-// is reported once calling is released, which it is also when a callback
-// ends the goroutine (runtime.Goexit): the reader of the connection, which
-// then ends the connection, and the Subscriber connects again.
-func (s *Subscriber) deliver(ctx context.Context, topic string, n openadr.Notification) {
-	var received, notified *guard.Failure
-	defer func() {
-		s.log.Report(received)
-		s.log.Report(notified)
-	}()
-	s.calling.Lock()
-	defer s.calling.Unlock()
-	if s.stopped() {
+// receive queues a notification for Notify. It runs on the goroutine that
+// reads the connection and never waits for the application.
+func (s *Subscriber) receive(topic string, n openadr.Notification) {
+	s.received.Add(1)
+	if s.deliveries.Post("Notify", func() { s.deliver(topic, n) }) {
 		return
 	}
-	s.notifying.Store(goid.ID())
-	defer s.notifying.Store(0)
-	if s.cfg.Metrics != nil {
-		received = guard.Try("Metrics.OnReceived", s.cfg.Metrics.OnReceived)
+	if s.stopped() {
+		s.discarded.Add(1)
+		return
 	}
-	// Not after a Close that came meanwhile, from OnReceived for one.
-	if !s.stopped() {
-		notified = guard.Try("Notify", func() { s.cfg.Notify(ctx, topic, n) })
-	}
+	s.dropped.Add(1)
+	s.obs.warn("mqtt: notification queue full, notification dropped", slog.String("topic", clip(topic)))
+	s.obs.metric("Metrics.OnDropped", Metrics.OnDropped)
 }
 
-// run runs the Subscriber until it is closed. A callback that ends its
-// goroutine with runtime.Goexit (the Metrics, the Logger's handler) ends
-// the connection it was on, and a new goroutine takes over.
-func (s *Subscriber) run() {
-	normal := false
-	defer func() {
-		if normal {
-			close(s.done)
+// deliver hands n to OnReceived and Notify, on the goroutine of
+// deliveries, unless the Subscriber was closed.
+func (s *Subscriber) deliver(topic string, n openadr.Notification) {
+	defer s.notifying.Enter()()
+	if s.stopped() {
+		s.discarded.Add(1)
+		return
+	}
+	if m := s.cfg.Metrics; m != nil {
+		s.obs.report(guard.Try("Metrics.OnReceived", m.OnReceived))
+		// Not after a Close that came meanwhile, from OnReceived for one.
+		if s.stopped() {
+			s.discarded.Add(1)
 			return
 		}
-		s.mu.Lock()
-		select {
-		case <-s.connected:
-			s.connected = make(chan struct{})
-		default:
-		}
-		s.mu.Unlock()
-		go s.run()
-	}()
+	}
+	s.delivered.Add(1)
+	s.cfg.Notify(s.ctx, topic, n)
+}
+
+// run runs the Subscriber until it is closed. No code of the application
+// runs on it, nor on the goroutine that reads a connection.
+func (s *Subscriber) run() {
+	defer close(s.done)
 	s.loop()
-	normal = true
 }
 
 func (s *Subscriber) loop() {
-	s.runner.Store(goid.ID())
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		<-s.stop
-		cancel()
-	}()
-
+	ctx := s.ctx
 	o := s.cfg.options()
-	o.OnLateAck = lateAck(s.log, s.cfg.Metrics, nil)
+	o.OnLateAck = s.obs.lateAck(&s.lateAcks)
 	o.OnMessage = func(topic string, payload []byte) {
 		n, err := codec.UnmarshalNotification(payload)
 		if err != nil {
-			s.warn("mqtt: a message that is not a notification", slog.String("topic", clip(topic)), slog.String("error", clip(err.Error())))
+			s.obs.warn("mqtt: a message that is not a notification", slog.String("topic", clip(topic)), slog.String("error", clip(err.Error())))
 			return
 		}
-		s.deliver(ctx, topic, n)
+		s.receive(topic, n)
 	}
 	// wait is the pause after a session that was lost: a broker that
 	// accepts every connection and subscription and drops it at once is
@@ -726,7 +880,7 @@ func (s *Subscriber) loop() {
 	wait := s.cfg.firstWait()
 	for {
 		conn := s.cfg.connect(s.stop, o, func(err error) {
-			s.warn("mqtt: cannot connect to the broker", slog.Any("error", err))
+			s.obs.warn("mqtt: cannot connect to the broker", slog.Any("error", err))
 		})
 		if conn == nil {
 			return
@@ -741,7 +895,7 @@ func (s *Subscriber) loop() {
 			if ctx.Err() != nil {
 				return
 			}
-			s.warn("mqtt: subscribing failed", slog.Any("error", err))
+			s.obs.warn("mqtt: subscribing failed", slog.Any("error", err))
 		}
 		if !pause(s.stop, wait) {
 			return
@@ -753,16 +907,7 @@ func (s *Subscriber) loop() {
 // session runs a subscribed connection until it is lost or the subscriber
 // stops, and returns how long it lasted.
 func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
-	ended := false
-	defer func() {
-		if !ended {
-			// A callback ended the goroutine: so ends the connection.
-			_ = conn.Close()
-		}
-	}()
-	// Reported before Ready returns: whoever was told the subscriber
-	// is connected finds it in the metrics.
-	metric(s.log, s.cfg.Metrics, "Metrics.OnConnected", Metrics.OnConnected)
+	s.obs.metric("Metrics.OnConnected", Metrics.OnConnected)
 	s.mu.Lock()
 	s.sessions++
 	close(s.connected)
@@ -771,8 +916,9 @@ func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
 
 	select {
 	case <-conn.Done():
-		metric(s.log, s.cfg.Metrics, "Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(conn.Err()) })
-		s.warn("mqtt: connection to the broker lost", slog.Any("error", conn.Err()))
+		err := conn.Err()
+		s.obs.metric("Metrics.OnDisconnected", func(m Metrics) { m.OnDisconnected(err) })
+		s.obs.warn("mqtt: connection to the broker lost", slog.Any("error", err))
 	case <-s.stop:
 		// The pause that follows sees stop and ends the run.
 		_ = conn.Close()
@@ -780,6 +926,5 @@ func (s *Subscriber) session(conn *imqtt.Conn) time.Duration {
 	s.mu.Lock()
 	s.connected = make(chan struct{})
 	s.mu.Unlock()
-	ended = true
 	return time.Since(began)
 }

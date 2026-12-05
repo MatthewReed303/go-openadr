@@ -124,11 +124,13 @@ func TestLateAcksAreCounted(t *testing.T) {
 	if err := sub.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// The connection reads in order: the stray SUBACK was read before the
-	// one that completed the subscription.
-	if n := sm.late.Load(); n != 1 {
+	// The connection reads in order: the stray SUBACK was read, and
+	// counted, before the one that completed the subscription. OnLateAck
+	// runs on a goroutine of its own.
+	if n := sub.Stats().LateAcks; n != 1 {
 		t.Errorf("the Subscriber counted %d late acknowledgements, want 1", n)
 	}
+	eventually(t, "OnLateAck of the Subscriber", func() bool { return sm.late.Load() == 1 })
 
 	pm := &lateCounts{}
 	pub, err := NewPublisher(PublisherConfig{Broker: login, Metrics: pm})
@@ -140,9 +142,10 @@ func TestLateAcksAreCounted(t *testing.T) {
 		pub.Publish("events/create", []byte(eventNotification))
 	}
 	eventually(t, "three notifications were published", func() bool { return pm.get().published == 3 })
-	if n := pm.late.Load(); n != 3 {
+	if n := pub.Stats().LateAcks; n != 3 {
 		t.Errorf("the Publisher counted %d late acknowledgements, want 3", n)
 	}
+	eventually(t, "OnLateAck of the Publisher", func() bool { return pm.late.Load() == 3 })
 	if got := pm.get(); got.connected != 1 || got.disconnected != 0 {
 		t.Errorf("the Publisher reported %+v: the stray acknowledgements ended a connection", got)
 	}
