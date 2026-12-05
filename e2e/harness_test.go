@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,6 +64,9 @@ type options struct {
 	authorizer      server.Authorizer
 	onAuthorization func(server.AuthorizationDecision)
 	onRequestDone   func(server.RequestReport)
+	// logger is the VTN's Logger; publisherMetrics the MQTT publisher's.
+	logger           *slog.Logger
+	publisherMetrics mqtt.Metrics
 }
 
 // stack is a running VTN with clients for one Business Logic client
@@ -113,6 +117,7 @@ func start(t testing.TB, o options) *stack {
 		Metrics: o.metrics, Limiter: o.limiter, NotifyReads: o.reads,
 		RedeliverEvery: o.redeliver, NotificationTTL: o.ttl,
 		Authorizer: o.authorizer, OnAuthorization: o.onAuthorization, OnRequestDone: o.onRequestDone,
+		Logger: o.logger,
 	}
 	if o.jwt {
 		s.idp = newIdentityProvider(t)
@@ -162,7 +167,7 @@ func start(t testing.TB, o options) *stack {
 			t.Fatal(err)
 		}
 		t.Cleanup(s.Broker.Close)
-		publisher, err := mqtt.NewPublisher(mqtt.PublisherConfig{Broker: mqtt.Broker{
+		publisher, err := mqtt.NewPublisher(mqtt.PublisherConfig{Metrics: o.publisherMetrics, Broker: mqtt.Broker{
 			URL: s.Broker.URL(), ClientID: "vtn", Username: "vtn", Password: "vtn-broker-password", Backoff: 20 * time.Millisecond,
 		}})
 		if err != nil {

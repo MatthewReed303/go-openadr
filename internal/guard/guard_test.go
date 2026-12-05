@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/guard/guardtest"
@@ -185,5 +186,31 @@ func TestCalls(t *testing.T) {
 	<-done
 	if n, _ := c.In(); n != 0 {
 		t.Fatalf("In = %d after a Goexit, want 0", n)
+	}
+}
+
+func TestWithin(t *testing.T) {
+	v, fail, ok := guard.Within(context.Background(), "Now", func() int { return 7 })
+	if v != 7 || fail != nil || !ok {
+		t.Errorf("a call that returns: %v %v %v", v, fail, ok)
+	}
+	_, fail, ok = guard.Within(context.Background(), "Now", func() int { guardtest.Stop(); return 0 })
+	if fail == nil || ok {
+		t.Errorf("a call that panics: %v %v", fail, ok)
+	}
+	_, fail, ok = guard.Within(context.Background(), "Now", func() int { runtime.Goexit(); return 0 })
+	if fail == nil || fail.Value() != guard.Goexit || ok {
+		t.Errorf("a call that calls Goexit: %v %v", fail, ok)
+	}
+	release := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, fail, ok = guard.Within(ctx, "Now", func() int { <-release; return 1 })
+	close(release)
+	if fail != nil || ok {
+		t.Errorf("a call that outlives its context: %v %v", fail, ok)
+	}
+	if f := guard.NewFailure("Notify", guard.Goexit); f.Value() != guard.Goexit || !strings.Contains(f.Stack(), "guard_test") {
+		t.Errorf("NewFailure: %v %q", f.Value(), f.Stack())
 	}
 }

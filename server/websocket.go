@@ -64,7 +64,12 @@ type sockets struct {
 	mu       sync.Mutex
 	byClient map[string][]*socket
 	closed   bool
-	serving  sync.WaitGroup
+	// serving counts the connections being served, and drained is closed
+	// once the sockets are closed and none is.
+	serving int
+	drained chan struct{}
+	// drainedClosed says drained is closed.
+	drainedClosed bool
 }
 
 func newSockets(cfg WebSocketConfig) *sockets {
@@ -77,14 +82,12 @@ func newSockets(cfg WebSocketConfig) *sockets {
 	if cfg.Queue <= 0 {
 		cfg.Queue = 256
 	}
-	return &sockets{cfg: cfg, byClient: map[string][]*socket{}}
+	return &sockets{cfg: cfg, byClient: map[string][]*socket{}, drained: make(chan struct{})}
 }
 
 // send queues a notification for every connection of a client. queued is
-// called for each connection it is queued for, before it is: by the time
-// a client reads a notification, it has been accounted for. queued runs
-// without the lock: a metrics hook that is slow holds up this send, and
-// neither the connections of other clients nor other sends.
+// called for each connection it is queued for, before it is, without the
+// lock; it posts the metrics hook (see notified) and does not wait for it.
 func (ss *sockets) send(clientID string, body []byte, queued func()) {
 	ss.mu.Lock()
 	var room []*socket
@@ -133,7 +136,7 @@ func (ss *sockets) reserve(c *socket) error {
 		return errTooManySocket
 	}
 	ss.byClient[c.clientID] = append(ss.byClient[c.clientID], c)
-	ss.serving.Add(1)
+	ss.serving++
 	return nil
 }
 
@@ -152,20 +155,37 @@ func (ss *sockets) release(c *socket) {
 	} else {
 		ss.byClient[c.clientID] = list
 	}
-	ss.serving.Done()
+	ss.serving--
+	ss.drainLocked()
 }
 
-// close disconnects every client and waits for the connections to end.
-func (ss *sockets) close() {
+// drainLocked closes drained once the sockets are closed and no connection
+// is served. Called with mu held.
+func (ss *sockets) drainLocked() {
+	if ss.closed && ss.serving == 0 && !ss.drainedClosed {
+		ss.drainedClosed = true
+		close(ss.drained)
+	}
+}
+
+// close disconnects every client. drained is closed once the connections
+// have ended (after SocketMetrics.OnSocketClosed); serving tells how many
+// have not.
+func (ss *sockets) close() (drained <-chan struct{}, serving func() int) {
 	ss.mu.Lock()
+	defer ss.mu.Unlock()
 	ss.closed = true
 	for _, list := range ss.byClient {
 		for _, c := range list {
 			c.close(ws.CloseGoingAway)
 		}
 	}
-	ss.mu.Unlock()
-	ss.serving.Wait()
+	ss.drainLocked()
+	return ss.drained, func() int {
+		ss.mu.Lock()
+		defer ss.mu.Unlock()
+		return ss.serving
+	}
 }
 
 // serveSocket is GET /notifiers/ws.
@@ -269,26 +289,4 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request, id auth.Ide
 			return
 		}
 	}
-}
-
-// Close ends what the Server has running of its own: the WebSockets of its
-// clients, which the HTTP server that serves it does not close when it
-// shuts down, because those connections are no longer its own, and the
-// sending again of recorded notifications (Config.Outbox). New WebSockets
-// are refused after. A Server with neither has nothing to close. Close may
-// be called more than once and from several goroutines at the same time;
-// each call returns when both have ended. It must not be called from a
-// callback of SocketMetrics, nor from the Outbox, the Store, the sender or
-// Now as the VTN calls them for an Outbox: those may run on the goroutines
-// Close waits for.
-func (s *Server) Close() error {
-	// From here a decision that allows has refused (Authorizer).
-	s.closed.Store(true)
-	if s.outbox != nil {
-		s.outbox.close()
-	}
-	if s.sockets != nil {
-		s.sockets.close()
-	}
-	return nil
 }

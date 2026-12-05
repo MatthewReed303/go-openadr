@@ -110,7 +110,12 @@ func TestMetrics(t *testing.T) {
 	for range 6 {
 		lost.Publish("t", []byte("x"))
 	}
-	if got := nowhere.get(); got.dropped < 3 || got.published != 0 {
+	// Counted at once; reported to the Metrics on their own goroutine.
+	if s := lost.Stats(); s.Dropped < 3 || s.Published != 0 {
+		t.Errorf("without a broker: %+v", s)
+	}
+	eventually(t, "OnDropped for each dropped notification", func() bool { return uint64(nowhere.get().dropped) == lost.Stats().Dropped })
+	if got := nowhere.get(); got.published != 0 {
 		t.Errorf("without a broker: %+v", got)
 	}
 	short, stop := context.WithTimeout(ctx, 50*time.Millisecond)

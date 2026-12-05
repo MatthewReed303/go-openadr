@@ -155,13 +155,16 @@ func newIssuer(cfg IssuerConfig) (*Issuer, error) {
 
 // Validate implements Validator.
 func (is *Issuer) Validate(_ context.Context, token string) (Identity, error) {
+	// The clock is the application's (IssuerConfig.Now): read before the
+	// lock, so that one that is slow holds this validation only.
+	now := is.now()
 	is.mu.Lock()
 	defer is.mu.Unlock()
 	g, ok := is.tokens[token]
 	if !ok {
 		return Identity{}, ErrInvalidToken
 	}
-	if !is.now().Before(g.expires) {
+	if !now.Before(g.expires) {
 		delete(is.tokens, token)
 		return Identity{}, ErrInvalidToken
 	}

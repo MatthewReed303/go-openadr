@@ -30,7 +30,7 @@ Errors a client method can return:
 | The VTN answered 409: a name is taken, a referenced object is missing, or dependents exist | `*openadr.Error`, matches `openadr.ErrConflict` | yes |
 | The VTN, or a gateway before it, answered 429 | `*openadr.Error`, matches `openadr.ErrTooManyRequests`; `RetryAfter` says how long to wait, if the answer did | yes; nothing was done |
 | The VTN answered 501: it does not have the operation | `*openadr.Error`, matches `openadr.ErrNotImplemented` and `openadr.ErrServer` | yes |
-| A gateway answered 502 or 504, or the VTN 503 | `*openadr.Error`, matches `openadr.ErrUnavailable` and `openadr.ErrServer` | yes; with 503 nothing was done |
+| A gateway answered 502 or 504, or the VTN 503 or 504 | `*openadr.Error`, matches `openadr.ErrUnavailable` and `openadr.ErrServer` | yes; with 503 nothing was done; with 502 or 504 the request may have been applied, as for a write of this module's VTN whose store did not answer in time (below) |
 | The VTN answered with any other 5xx | `*openadr.Error`, matches `openadr.ErrServer` | yes |
 | The VTN answered with another status outside 2xx (405, 413, 426) | `*openadr.Error`; matches no sentinel | yes |
 | The object, or an object ID, violates the schema | `*openadr.ValidationError`, matches `openadr.ErrInvalid` | no |
@@ -64,7 +64,7 @@ All in package `openadr`, unless a package is named.
 | `ErrProtocol` | an answer that is not what the protocol says it is |
 | `ErrClosed` | the use of something after it was closed: `Next` on a closed notification stream, `Ready` on a closed subscriber, a write to a closed `storage.File`; and what the webhook sender reports for a notification it gave up on because it was closed |
 | `auth.ErrInvalidToken` | what a `Validator` returns for a token that is unknown, malformed or expired |
-| `server.ErrDecisionEnded`, `webhook.ErrDecisionEnded` | the refusal of an operation or notification whose decision allowed it too late (after `Close`, or after the request ended); both match `ErrUnavailable` |
+| `server.ErrDecisionEnded`, `webhook.ErrDecisionEnded` | the refusal of an operation or notification whose decision allowed it too late (after `Shutdown` or `Close`, after the request ended, or for a notification after `server.Config.NotificationTimeout`); both match `ErrUnavailable` |
 | `storage.ErrCorrupt` | `storage.OpenFile` on a journal it cannot replay |
 | `storage.ErrReadOnly` | every write to a `storage.File` after one the journal could not take |
 | `timeline.ErrTooLarge` | a table of more than about a million rows |
@@ -155,7 +155,7 @@ token. No API request is made in any of these cases.
 ## Transport, context and timeouts
 
 - Errors of the HTTP exchange are returned as `net/http` produces them. Whether the VTN received the request is then unknown.
-- Every method takes a context that bounds the whole call, including a token request it may trigger. `context.Canceled` and `context.DeadlineExceeded` are preserved for `errors.Is`.
+- Every method takes a context that bounds the whole call, including its wait for a token request. `context.Canceled` and `context.DeadlineExceeded` are preserved for `errors.Is`. The token request itself is shared by the calls that need a token, and is not cancelled with any one of them: it ends within 30 seconds, and its failure is returned to each call that still waits for it. A transport of `Config.HTTPClient` that panics or calls `runtime.Goexit` during it fails it with a plain error, `client: the token request did not return normally: ...`.
 - The default `http.Client` has a 30 second timeout per HTTP exchange. A client passed in `Config.HTTPClient` brings its own.
 
 ## Retries
@@ -251,7 +251,10 @@ program name with a comma, a TXT entry over 255 bytes.
 Finding no VTN is not an error: `Browse` returns an empty list. A cancelled
 context is one, when nothing was found before. Packets that cannot be sent
 on one interface while others work are logged by an `Advertiser` with a
-logger, and are nothing a caller hears of.
+logger and counted in its `Stats`, and are nothing a caller hears of.
+`Advertiser.Close` returns an error that matches `context.DeadlineExceeded`
+when the handler of its `Logger` did not take what was logged within 5
+seconds, and every later `Close` returns the same.
 
 ## In the VTN
 
@@ -296,7 +299,7 @@ problem object; the text of the error is not sent:
 | `openadr.ErrUnavailable` | 503 |
 | any other error | 403 |
 | a panic | 500, logged |
-| nil, after `Close` or after the request's context ended | 503; `AuthorizationDecision.Err` is `server.ErrDecisionEnded`, which matches `openadr.ErrUnavailable` |
+| nil, after `Shutdown` or `Close`, or after the request's context ended | 503; `AuthorizationDecision.Err` is `server.ErrDecisionEnded`, which matches `openadr.ErrUnavailable` |
 
 A refused notification is not sent, and nothing is answered for it: it is
 reported to `Config.OnAuthorization`.
@@ -323,8 +326,19 @@ to `/notifiers/ws`, or a WebSocket handshake of another version), 429 (with
 topic operations without `Config.MQTT`, `/notifiers` without any of them,
 `/notifiers/ws` without `Config.WebSocket`; `/auth/token` without a
 `TokenHandler`, and `/auth/server` on a VTN that authenticates nobody) and
-503 (the request's context ended, or a WebSocket was asked for while the
-VTN shuts down).
+503 (the request's context ended; a WebSocket was asked for while the VTN
+shuts down; or a create, update or delete could not be done in time, with
+one of these details: `another write of the same object did not end in
+time`, after `Config.WriteWait`; `too many writes of the same object are
+waiting`, with 16 waiting), and 504 (a create, update or delete whose
+store did not answer within `Config.StoreTimeout`, with the detail `the
+store did not answer in time; the write may still take effect`).
+
+After that 504 the write may have been applied: its store calls go on, and when they succeed the object is
+stored and its notifications are sent. Until they return, every other write
+of the object is answered 503. Read the object before a write is repeated;
+a create repeated after it can make a second object, or be answered 409 for
+a name that is now taken.
 
 A callback URL the VTN refuses is a 400 whose detail names the property and
 the reason, for example `objectOperations[0].callbackUrl must use https` or
@@ -353,10 +367,14 @@ says so.
 
 A notification can also be lost before it is sent: to decide whom to tell,
 the VTN reads its subscriptions, and the targets of its VENs, from the
-store. When that read fails, the failure is logged and nobody is told; the
-request that caused the notification has succeeded and is answered so. The
-reverse does not happen: nobody is notified of a change whose request was
-answered with an error.
+store. When that read fails, or does not return within
+`Config.NotificationTimeout`, the failure is logged and those it was for
+are not told; the request that caused the notification has succeeded and
+is answered so. A notification whose `Authorizer` decision has not come
+within that time is not sent either. Nobody is notified of a change whose
+request was answered with an error, but for a write answered 504 because
+its store did not answer in time: when the store then succeeds, its
+notifications are sent.
 
 A WebSocket has no retries. A notification for a client whose queue is full
 is not sent: the VTN closes that connection with code 1013, so that the
@@ -364,6 +382,15 @@ client notices and catches up, rather than leave it behind without a word.
 
 Every constructor returns an error that matches `openadr.ErrConfiguration`
 for a configuration it cannot work with, and says what is wrong with it.
+
+`Close` of `server.Server`, `mqtt.Subscriber`, `websocket.Subscriber` and
+`discovery.Advertiser` returns nil when what it waits for has ended within
+5 seconds, and otherwise an error that matches `context.DeadlineExceeded`:
+something of the application's (a callback, a store call of the outbox, a
+log handler) was still running, and was left to end by itself and counted
+in `Stats`. `Shutdown(ctx)` of the VTN and the subscribers, and
+`Close(ctx)` of `webhook.Sender` and `mqtt.Publisher`, return `ctx.Err()`
+when ctx ended first.
 
 ## What is not an error
 

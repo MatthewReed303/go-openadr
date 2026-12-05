@@ -167,6 +167,7 @@ func TestCallbacksThatDoNotReturnOnTheRequestPath(t *testing.T) {
 			if status != 201 || err != nil {
 				t.Errorf("%s %s: %d %v", c.name, mode, status, err)
 			}
+			settled(t, vtn)
 			if n := hooks.sent.Load(); n != 2 {
 				t.Errorf("%s %s: %d of 2 subscribers notified", c.name, mode, n)
 			}

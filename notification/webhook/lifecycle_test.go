@@ -132,20 +132,20 @@ func TestSenderCallbacksThatDoNotReturnNormally(t *testing.T) {
 	h.Wait(t, "the entry of the failure, lost", func(entries []guardtest.Entry) bool { return count(entries, notDelivered) == 1 })
 	h.WaitFailures(t, "Logger", 1)
 
-	// One with the webhook, one waiting, and the third dropped, on this
-	// goroutine: reported before SendConfirmed returns.
+	// One with the webhook, one waiting, and the third dropped. Its done
+	// function runs on this goroutine, before SendConfirmed returns; the
+	// Metrics and the Logger run on the observation goroutine, after.
 	s.Send(hook.URL+"/wait", "", []byte(`{}`))
 	within(t, "the request", arrived)
 	s.Send(hook.URL+"/ok", "", []byte(`{}`))
 	s.SendConfirmed(hook.URL+"/ok", "", []byte(`{}`), stopDone)
-	if n := h.Failures("Metrics.OnDropped"); n != 1 {
-		t.Errorf("OnDropped reported %d times", n)
-	}
 	if n := h.Failures("SendConfirmed done"); n != 3 {
 		t.Errorf("done reported %d times", n)
 	}
-	if n, lost := h.Failures("Logger"), count(h.Entries(), queueFull); n != 2 || lost != 1 {
-		t.Errorf("the Logger reported %d times, for %d entries of a full queue", n, lost)
+	h.WaitFailures(t, "Metrics.OnDropped", 1)
+	h.WaitFailures(t, "Logger", 2)
+	if lost := count(h.Entries(), queueFull); lost != 1 {
+		t.Errorf("%d entries of a full queue, want 1", lost)
 	}
 	close(release)
 	h.WaitFailures(t, "Metrics.OnDelivered", 3)
@@ -342,27 +342,27 @@ func oneServer(srv *httptest.Server) *http.Client {
 	}}}
 }
 
-// L10: two workers whose callbacks call Close at the same time both
-// return: neither waits for the other.
+// L10: callbacks that call Close return, and neither waits for the other.
+// The Metrics run one at a time on a goroutine of their own: the first
+// OnDelivered holds it until both notifications are delivered, which a
+// worker does without it, and then both call Close.
 func TestSenderCloseFromTwoCallbacks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer srv.Close()
 	var (
 		s        *Sender
 		created  = make(chan struct{})
-		in       atomic.Int32
-		bothIn   = make(chan struct{})
 		returned = make(chan struct{}, 2)
 	)
 	m := &senderHooks{hook: "OnDelivered", f: func() {
 		<-created
-		if in.Add(1) == 2 {
-			close(bothIn)
-		}
-		select {
-		case <-bothIn:
-		case <-time.After(10 * time.Second):
-			t.Error("the two deliveries were not reported at the same time")
+		deadline := time.Now().Add(10 * time.Second)
+		for s.Stats().Delivered < 2 {
+			if time.Now().After(deadline) {
+				t.Error("the second delivery waited for the first OnDelivered")
+				break
+			}
+			time.Sleep(time.Millisecond)
 		}
 		if err := s.Close(context.Background()); err != nil {
 			t.Errorf("Close: %v", err)

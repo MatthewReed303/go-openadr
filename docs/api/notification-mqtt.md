@@ -46,10 +46,10 @@ type LateAckMetrics interface {
 	// UNSUBACK) of a packet identifier that no request of the connection
 	// waits for: the answer to a publish or a subscription that was given
 	// up on, which came after all, or one that answers nothing. It is
-	// dropped, and completes no other request. OnLateAck runs on the
-	// goroutine that reads the connection. Like the other callbacks it must
-	// not block, and one that does not return normally is logged in the
-	// same way.
+	// dropped, and completes no other request. OnLateAck is handed over as
+	// the other callbacks are, not called on the goroutine that reads the
+	// connection; one that does not return normally is logged in the same
+	// way.
 	OnLateAck()
 }
 ```
@@ -61,7 +61,7 @@ LateAckMetrics is an extension of Metrics: a Metrics value of a Publisher or a S
 ```go
 type Metrics interface {
 	// OnConnected is called when a connection to the broker is made, and,
-	// for a Subscriber, the subscriptions with it.
+	// for a Subscriber, the subscriptions with it; Ready waits for it.
 	OnConnected()
 	// OnDisconnected is called when a connection is lost or given up, with
 	// the reason.
@@ -69,20 +69,23 @@ type Metrics interface {
 	// OnPublished is called when the broker has confirmed a notification.
 	OnPublished()
 	// OnDropped is called when a notification is not queued, because the
-	// queue is full: the broker has been away for too long. It is also
-	// called for a notification that MQTT cannot carry, a topic with a
+	// queue is full: for a Publisher, the broker has been away for too
+	// long; for a Subscriber, Notify has fallen behind. It is also called
+	// for a notification that a Publisher cannot send, a topic with a
 	// wildcard or NUL or a topic or body too long, which is dropped
 	// instead of sent again.
 	OnDropped()
 	// OnReceived is called for every notification a Subscriber hands to
-	// its Notify function, before it does. A notification is not handed
-	// to Notify when the Subscriber was closed meanwhile, by OnReceived
-	// for one.
+	// its Notify function, before it does, on the goroutine of Notify. A
+	// notification is not handed to Notify when the Subscriber was closed
+	// meanwhile, by OnReceived for one.
 	OnReceived()
 }
 ```
 
-Metrics receives a callback for what a Publisher or a Subscriber does. A Publisher calls OnPublished and OnDropped, a Subscriber OnReceived, and both the two about the connection. The callbacks run on the goroutines of the Publisher or Subscriber, or for OnDropped on the caller's of Publish, and must not block. They run without a lock of the Publisher or Subscriber held, but OnReceived, which runs as Notify does: one at a time, and a Close on another goroutine waits for it. Implementations must be safe for concurrent use.
+Metrics receives a callback for what a Publisher or a Subscriber does. A Publisher calls OnPublished and OnDropped, a Subscriber OnReceived and OnDropped, and both the two about the connection.
+
+The callbacks never run on a goroutine that publishes or reads a connection, nor on the caller's of Publish. OnReceived runs on the goroutine that calls Notify, just before it. The others are handed to a goroutine of their own, one at a time and in order, and nothing waits for them: up to 256 may wait, and those that come while 256 do are not made, and are counted (ObservationsDropped of Stats). So it is for the entries of the Logger. A callback that blocks holds up the callbacks and entries after it, and nothing else; it should still return soon. Implementations must be safe for concurrent use.
 
 A callback that does not return normally is logged at error level, as "mqtt: callback did not return normally" with the fields callback, value and stack, and the Publisher or Subscriber goes on as if it had returned. So is the handler of the Logger, which loses that entry.
 
@@ -94,17 +97,10 @@ type Publisher struct {
 	// running bounds what run waits for; Close ends it, with stop. It is a
 	// pointer so that Publisher stays comparable.
 
-	// calls counts run, and a reader of a connection in OnLateAck, while
-	// they are in a callback: a Close that ran out of time abandons them.
-	// A pointer, as running.
+	// obs runs the Metrics callbacks and the Logger's entries. A pointer,
+	// as running.
 
-	// waitedFor are the goroutines Close waits for: that of run, and one
-	// that reads a connection while it is in OnLateAck, which run may wait
-	// for. A Close on one of them does not wait. A pointer, as running.
-
-	// current is the message being published, which a run that takes over
-	// from one a callback ended publishes first. Only the run goroutine
-	// uses it.
+	// counts are what Stats returns. A pointer, as running.
 
 }
 ```
@@ -129,9 +125,9 @@ NewPublisher returns a running Publisher. It does not wait for the broker: the c
 func (p *Publisher) Close(ctx context.Context) error
 ```
 
-Close stops accepting notifications and waits until those that are queued have reached the broker, or until ctx ends, whichever is first. When ctx ends first, what is queued and a PUBLISH waiting for its acknowledgement are given up, and Close returns ctx.Err() once the Publisher has stopped or is held by a callback of the application (the Metrics, the Logger's handler). Close does not wait for such a callback: it is abandoned, and the Publisher, once it returns, publishes nothing more and stops. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
+Close stops accepting notifications and waits until those that are queued have reached the broker, or until ctx ends, whichever is first. When ctx ends first, what is queued and a PUBLISH waiting for its acknowledgement are given up and counted (Discarded of Stats), and the Publisher stops: what it waits for then is its own code, bounded by the time it takes to close a connection. Then Close waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded, and one in progress is abandoned (see Stats). Close returns ctx.Err() when ctx ended first, and nil otherwise. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
 
-Close may also be called from the Metrics callbacks and the Logger's handler. On a goroutine of the Publisher, which it would wait for, it does not wait: it stops accepting notifications and returns nil at once, and the Publisher goes on, once that callback has returned, until what is queued has reached the broker or ctx has ended, as it does for a Close on another goroutine. OnDropped for a full queue, and its log entry, run on the goroutine that called Publish: a Close there waits.
+Close may also be called from the Metrics callbacks and the Logger's handler. There it does not wait: it stops accepting notifications and returns nil at once, and the Publisher goes on until what is queued has reached the broker or ctx has ended, as it does for a Close on another goroutine.
 
 #### func (Publisher) Publish
 
@@ -139,7 +135,15 @@ Close may also be called from the Metrics callbacks and the Logger's handler. On
 func (p *Publisher) Publish(topic string, body []byte)
 ```
 
-Publish queues a notification for a topic and returns at once.
+Publish queues a notification for a topic and returns at once. A notification for a full queue is dropped: counted, logged and reported to OnDropped, none of which Publish waits for.
+
+#### func (Publisher) Stats
+
+```go
+func (p *Publisher) Stats() PublisherStats
+```
+
+Stats returns what the Publisher has done and not done so far.
 
 ### type PublisherConfig
 
@@ -160,17 +164,51 @@ type PublisherConfig struct {
 
 PublisherConfig configures a Publisher.
 
+### type PublisherStats
+
+```go
+type PublisherStats struct {
+	// Published counts the notifications the broker has confirmed.
+	Published uint64
+	// Dropped counts the notifications not queued because the queue was
+	// full, and those MQTT cannot carry (see Metrics.OnDropped).
+	Dropped uint64
+	// Discarded counts the notifications given up when the context of Close
+	// ended: those still queued, and one waiting for its acknowledgement.
+	Discarded uint64
+	// LateAcks counts the acknowledgements nothing waited for (see
+	// LateAckMetrics).
+	LateAcks uint64
+	// ObservationsDropped counts the Metrics callbacks and log entries not
+	// made because 256 were waiting, or because the Publisher was closed.
+	ObservationsDropped uint64
+	// ObservationsDiscarded counts those given up when the context of
+	// Close ended.
+	ObservationsDiscarded uint64
+	// AbandonedCallbacks is 1 while a Metrics callback or an entry of the
+	// Logger that was in progress when the context of Close ended has not
+	// returned, 0 otherwise.
+	AbandonedCallbacks uint64
+}
+```
+
+PublisherStats are counts of what a Publisher did and did not do, kept by the Publisher whether or not it has Metrics.
+
 ### type Subscriber
 
 ```go
 type Subscriber struct {
 
+	// ctx is that of Notify, ended by Close.
+
 	// closed while subscribed
 
-	// calling is held while Notify runs, so that Close can wait for it.
+	// deliveries calls Notify, one notification at a time.
 
-	// runner is the goroutine of run, and notifying the one in Notify
-	// (0 when none): a Close called on one of them does not wait for it.
+	// notifying is the goroutine of deliveries while it delivers: a Close
+	// there does not wait for it.
+
+	// obs runs the other callbacks and the Logger's entries.
 
 }
 ```
@@ -193,9 +231,7 @@ NewSubscriber returns a running Subscriber. It does not wait for the broker; use
 func (s *Subscriber) Close() error
 ```
 
-Close disconnects and stops the Subscriber, and returns when it has stopped and a Notify in progress has returned. Notify is not called after Close has returned.
-
-Close may be called more than once, from several goroutines at the same time, and from Notify, the Metrics callbacks and the Logger's handler. From one of those it does not wait for the callback it is called from, which goes on until it returns. Called from Notify, OnReceived or OnLateAck, it returns when the rest of the Subscriber has stopped. Called from OnConnected, OnDisconnected or the Logger's handler, it may return before that: the Subscriber stops once that callback has returned, and a Notify in progress goes on until it returns. In every case no Notify begins after Close has returned. A goroutine that Notify waits for is not Notify: a Close there waits for Notify, which must not wait for it.
+Close is Shutdown with a context that ends after 5 seconds.
 
 #### func (Subscriber) Ready
 
@@ -203,7 +239,7 @@ Close may be called more than once, from several goroutines at the same time, an
 func (s *Subscriber) Ready(ctx context.Context) error
 ```
 
-Ready waits until the Subscriber is connected and subscribed: from then on, what the VTN publishes is received.
+Ready waits until the Subscriber is connected and subscribed: from then on, what the VTN publishes is received. It also waits, within ctx, until the Metrics callbacks handed over before, OnConnected for that connection among them, have been called: whoever is told the Subscriber is ready finds it in the metrics.
 
 #### func (Subscriber) Sessions
 
@@ -212,6 +248,24 @@ func (s *Subscriber) Sessions() int
 ```
 
 Sessions is the number of times the Subscriber has connected and subscribed. It grows by one with every reconnect: a client that polls after a reconnect watches it.
+
+#### func (Subscriber) Shutdown
+
+```go
+func (s *Subscriber) Shutdown(ctx context.Context) error
+```
+
+Shutdown disconnects and stops the Subscriber, ends the context of Notify, and waits until it has stopped and a Notify in progress has returned, or until ctx ends. Notifications that were received and not yet handed to Notify are not: they are counted (Discarded of Stats). It then waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded. When ctx ends first, a Notify or other callback in progress is abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err(); what the Subscriber itself does to stop is its own code, which ends promptly. No Notify begins after Shutdown has returned.
+
+Shutdown and Close may be called more than once, from several goroutines at the same time, and from Notify, the Metrics callbacks and the Logger's handler. From one of those they do not wait for the callbacks of the Subscriber, the one they are called from included: they return when the Subscriber has stopped receiving, and the callbacks still handed over run once the one in progress has returned.
+
+#### func (Subscriber) Stats
+
+```go
+func (s *Subscriber) Stats() SubscriberStats
+```
+
+Stats returns what the Subscriber has done and not done so far.
 
 ### type SubscriberConfig
 
@@ -223,13 +277,20 @@ type SubscriberConfig struct {
 	// Required.
 	Topics []string
 	// Notify is called for each notification, one at a time, in the order
-	// the broker delivers them. Required. It should return soon: nothing
-	// else is received meanwhile. It may call Close (see Close). A Notify
-	// that does not return normally is logged at error level, as
-	// "mqtt: callback did not return normally" with the fields callback,
-	// value and stack; the message is acknowledged and the Subscriber
-	// goes on with the next.
+	// the broker delivers them, on a goroutine of the Subscriber that does
+	// not read the connection. Required. It should return soon: what
+	// arrives meanwhile waits in a queue (see Queue). It may call Close
+	// (see Close). A Notify that does not return normally is logged at
+	// error level, as "mqtt: callback did not return normally" with the
+	// fields callback, value and stack, and the Subscriber goes on with the
+	// next.
 	Notify func(ctx context.Context, topic string, n openadr.Notification)
+	// Queue is the number of received notifications that may wait for
+	// Notify; 256 when zero. A notification is acknowledged to the broker
+	// when it is queued. One that arrives while the queue is full is
+	// dropped: counted (Dropped of Stats), logged and reported to
+	// Metrics.OnDropped.
+	Queue int
 	// Logger receives connection failures and messages that are not
 	// notifications. Nil disables logging.
 	Logger *slog.Logger
@@ -240,3 +301,36 @@ type SubscriberConfig struct {
 ```
 
 SubscriberConfig configures a Subscriber.
+
+### type SubscriberStats
+
+```go
+type SubscriberStats struct {
+	// Received counts the notifications received from the broker.
+	Received uint64
+	// Delivered counts the notifications handed to Notify.
+	Delivered uint64
+	// Dropped counts the notifications not queued because Queue were
+	// waiting.
+	Dropped uint64
+	// Discarded counts the notifications received and not handed to Notify
+	// because the Subscriber was closed.
+	Discarded uint64
+	// LateAcks counts the acknowledgements nothing waited for (see
+	// LateAckMetrics).
+	LateAcks uint64
+	// ObservationsDropped counts the Metrics callbacks and log entries not
+	// made because 256 were waiting, or because the Subscriber was closed.
+	ObservationsDropped uint64
+	// ObservationsDiscarded counts those given up when Close ran out of
+	// time.
+	ObservationsDiscarded uint64
+	// AbandonedCallbacks counts the calls of the application (Notify, a
+	// Metrics callback, an entry of the Logger) that were in progress when
+	// Close ran out of time and have not returned: at most one Notify and
+	// one other.
+	AbandonedCallbacks uint64
+}
+```
+
+SubscriberStats are counts of what a Subscriber did and did not do, kept by the Subscriber whether or not it has Metrics.

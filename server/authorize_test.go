@@ -128,6 +128,7 @@ func newRig(t *testing.T, cfg server.Config) *rig {
 	rg.report = id(call(vtn, "POST", "/reports", "ven", rg.reportBody()))
 	rg.subscription = id(call(vtn, "POST", "/subscriptions", "bl", subscriptionBody))
 	rg.group = id(call(vtn, "POST", "/resource_groups", "bl", `{"resourceGroupName":"g"}`))
+	settled(t, vtn)
 	rg.reset()
 	return rg
 }
@@ -279,6 +280,7 @@ func TestAuthorizerRefuseAllSweep(t *testing.T) {
 	if after := rg.snapshot(t); after != before {
 		t.Errorf("the store changed:\n%s\n%s", before, after)
 	}
+	settled(t, rg.vtn)
 	if v, s, p := rg.hooks.verifies.Load(), rg.hooks.sends.Load(), rg.pub.count(); v+s != 0 || p != 0 {
 		t.Errorf("verifies %d, sends %d, published %d", v, s, p)
 	}
@@ -431,6 +433,7 @@ func TestAuthorizerNotifications(t *testing.T) {
 	if r.status != 200 {
 		t.Fatalf("%d %s", r.status, r.body)
 	}
+	settled(t, rg.vtn)
 	if n := rg.hooks.sends.Load(); n != 0 {
 		t.Errorf("%d notifications sent", n)
 	}

@@ -354,8 +354,9 @@ func copyOf[T any](c wire.ObjectCodec[T], v T) any {
 // MetricsExtensions are the optional interfaces of Metrics that the VTN
 // found on Config.Metrics, by type assertion, at New.
 type MetricsExtensions struct {
-	Notification bool // NotificationMetrics
-	Socket       bool // SocketMetrics
+	Notification     bool // NotificationMetrics
+	Socket           bool // SocketMetrics
+	NotificationLoss bool // NotificationLossMetrics
 }
 
 // MetricsExtensions returns which optional interfaces of Metrics the
@@ -363,5 +364,5 @@ type MetricsExtensions struct {
 // calls. A wrapper of a Metrics must implement (and forward) them itself:
 // a struct that embeds the Metrics interface implements none of them.
 func (s *Server) MetricsExtensions() MetricsExtensions {
-	return MetricsExtensions{Notification: s.notifications != nil, Socket: s.socketMetrics != nil}
+	return MetricsExtensions{Notification: s.notifications != nil, Socket: s.socketMetrics != nil, NotificationLoss: s.lossMetrics != nil}
 }

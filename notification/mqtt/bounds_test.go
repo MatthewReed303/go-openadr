@@ -167,6 +167,10 @@ func TestSubscriberLogsUndecodableMessagesBounded(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the notification did not arrive")
 	}
+	// The entry is made on the goroutine of the Logger, apart from Notify.
+	if err := sub.obs.lane.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	log := logged.String()

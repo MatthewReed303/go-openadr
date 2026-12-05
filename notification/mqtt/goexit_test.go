@@ -110,7 +110,7 @@ func TestDeliverAfterClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.Close()
-	s.deliver(context.Background(), "events/create", openadr.Notification{})
+	s.deliver("events/create", openadr.Notification{})
 	if notified.Load() != 0 {
 		t.Error("delivered after Close")
 	}

@@ -43,6 +43,7 @@ import (
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/auth"
 	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/lane"
 	"github.com/otfabric/go-openadr/internal/wire"
 	v310 "github.com/otfabric/go-openadr/internal/wire/v310"
 	"github.com/otfabric/go-openadr/server/storage"
@@ -161,6 +162,33 @@ type Config struct {
 	// runs as OnAuthorization does, after the answer was written and before
 	// ServeHTTP returns.
 	OnRequestDone func(RequestReport)
+	// WriteWait bounds how long a write waits for another write of the
+	// same object (or of what it reads, or of the same quota) to end,
+	// besides the request's context: then it is answered 503. At most 16
+	// writes wait for one of them; one more is answered 503 at once. 5
+	// seconds when zero or less. See ServerStats.
+	WriteWait time.Duration
+	// StoreTimeout bounds the store calls of a write: one whose store has
+	// not returned by then is answered 504, and may still take effect. It
+	// keeps the object reserved until the store returns, and when it
+	// succeeds its notifications are sent then, in order. It also bounds
+	// each call of the Store and the Outbox that the VTN makes for its
+	// outbox, each on a goroutine of its own: one that has not returned by
+	// then is given up and counted, whether or not it honours its context,
+	// and no other of its kind is made until it has returned. 10 seconds
+	// when zero or less. See ServerStats.
+	StoreTimeout time.Duration
+	// NotificationTimeout bounds the preparation of the notifications of
+	// one operation: the reads of the store they need and the decisions of
+	// the Authorizer about them, each made on a goroutine of its own. A
+	// notification that is not decided in time is not sent; a read that
+	// does not return in time costs the notifications that need it. It
+	// also bounds each call of Webhooks and of the MQTT Publisher that
+	// hands a notification over: one that has not returned by then is given
+	// up and counted, and until it returns the notifications of that
+	// mechanism are dropped and counted. 10 seconds when zero or less. See
+	// ServerStats.
+	NotificationTimeout time.Duration
 }
 
 // WebhookSender is what the VTN needs to notify by webhook. *webhook.Sender
@@ -179,9 +207,21 @@ type WebhookSender interface {
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
 	// bearerToken is empty when the subscription has none. It is called on
-	// a goroutine of its own while the request that changed the object
-	// waits for it; one that does not return normally is logged and costs
-	// that notification only.
+	// a goroutine of its own, after the write the notification is for may
+	// have been answered, in the order of the writes of the object, and no
+	// write waits for it: one that has not returned within
+	// Config.NotificationTimeout is given up and counted, and until it
+	// returns no other notification of that subscriber is handed to the
+	// sender (they are dropped and counted; see ServerStats), nor any of
+	// another subscriber while 8 subscribers each have such a call. One that does not return
+	// normally is logged and costs that notification only.
+	// A sender that also has the method
+	//
+	//	SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error))
+	//
+	// is handed every notification with it instead, Send and
+	// SendConfirmed alike, with owner the client ID of the subscription,
+	// so that it can keep each client's notifications apart.
 	Send(callbackURL, bearerToken string, body []byte)
 }
 
@@ -243,8 +283,31 @@ type Server struct {
 	// them.
 	tracking bool
 	requests atomic.Uint64
-	// closed is set by Close: a decision that allows after it refuses.
+	// closed is set by Shutdown: a decision that allows after it refuses.
 	closed atomic.Bool
+
+	// owned is Config.Webhooks when it keeps each client's notifications
+	// apart; see ownedSender.
+	owned ownedSender
+	// order keeps each object's notifications in the order of its writes.
+	order tickets
+	// storeTimeout and notifyTimeout are Config.StoreTimeout and
+	// Config.NotificationTimeout.
+	storeTimeout, notifyTimeout time.Duration
+	// ctx ends when Shutdown starts: the store calls of the VTN's own
+	// goroutines are made with it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// observations writes the log entries of the VTN's own goroutines.
+	observations *lane.Lane
+	stats        stats
+	// lossMetrics is told of notifications dropped before a hand-off.
+	lossMetrics NotificationLossMetrics
+	// The gates of the mechanisms of the application's and of the outbox's
+	// calls (see boundedCall).
+	// The gates of the application's code the VTN gives up on (see gate):
+	// the senders of webhooks by owner, the rest for all at once.
+	webhookGate, mqttGate, addGate, outboxGate, senderGate gate
 }
 
 // New returns a Server for cfg.
@@ -305,7 +368,24 @@ func newServer(cfg Config) (*Server, error) {
 		onAuthorization: cfg.OnAuthorization,
 		onRequestDone:   cfg.OnRequestDone,
 		tracking:        cfg.Authorizer != nil || cfg.OnRequestDone != nil,
+
+		storeTimeout:  cfg.StoreTimeout,
+		notifyTimeout: cfg.NotificationTimeout,
 	}
+	s.owned, _ = cfg.Webhooks.(ownedSender)
+	s.reserved.wait = cfg.WriteWait
+	if s.reserved.wait <= 0 {
+		s.reserved.wait = defaultWriteWait
+	}
+	if s.storeTimeout <= 0 {
+		s.storeTimeout = defaultStoreTimeout
+	}
+	if s.notifyTimeout <= 0 {
+		s.notifyTimeout = defaultNotificationTimeout
+	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.webhookGate.most, s.senderGate.most = handoffWorkers, handoffWorkers
+	s.observations = lane.New(observationQueue, s.logger)
 	if cfg.Outbox != nil {
 		sender, ok := cfg.Webhooks.(ConfirmingSender)
 		if !ok {
@@ -315,6 +395,7 @@ func newServer(cfg Config) (*Server, error) {
 		defer func() { s.outbox = newOutbox(s, cfg.Outbox, sender, cfg.NotificationTTL, cfg.RedeliverEvery) }()
 	}
 	s.notifications, _ = cfg.Metrics.(NotificationMetrics)
+	s.lossMetrics, _ = cfg.Metrics.(NotificationLossMetrics)
 	s.socketMetrics, _ = cfg.Metrics.(SocketMetrics)
 	if cfg.WebSocket != nil {
 		s.sockets = newSockets(*cfg.WebSocket)
@@ -677,8 +758,17 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		tooLarge   *http.MaxBytesError
 		refused    forbidden
 		media      unsupportedMediaType
+		busy       *unavailable
 	)
 	switch {
+	case errors.As(err, &busy):
+		// The VTN could not do it in time: 503, the client may try again;
+		// or it may still take effect: 504.
+		status := http.StatusServiceUnavailable
+		if busy.status != 0 {
+			status = busy.status
+		}
+		s.problem(w, r, status, busy.detail)
 	case errors.As(err, &media):
 		s.problem(w, r, http.StatusUnsupportedMediaType, string(media))
 	case errors.As(err, &invalid):
@@ -825,12 +915,16 @@ func writeObject[T any](s *Server, w http.ResponseWriter, r *http.Request, statu
 
 // created returns the metadata of a new object.
 func (s *Server) created() (openadr.Metadata, error) {
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		return openadr.Metadata{}, err
-	}
 	now := s.now().UTC()
-	return openadr.Metadata{ID: hex.EncodeToString(raw), Created: now, Modified: now}, nil
+	return openadr.Metadata{ID: newID(), Created: now, Modified: now}, nil
+}
+
+// newID returns the ID of a new object. crypto/rand.Read does not fail: it
+// ends the program when the system cannot give it random bytes.
+func newID() string {
+	raw := make([]byte, 16)
+	_, _ = rand.Read(raw)
+	return hex.EncodeToString(raw)
 }
 
 // modified returns the metadata of an object that is being replaced.

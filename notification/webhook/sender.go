@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/otfabric/go-openadr/internal/backoff"
 	"github.com/otfabric/go-openadr/internal/goid"
 	"github.com/otfabric/go-openadr/internal/guard"
+	ilane "github.com/otfabric/go-openadr/internal/lane"
 )
 
 // SenderConfig configures a Sender. The zero value is a Sender for
@@ -60,18 +62,26 @@ type SenderConfig struct {
 	// Workers is the number of deliveries that run at once, each to a
 	// host of its own; 4 when zero.
 	Workers int
-	// Logger receives failed and dropped deliveries. Nil disables logging.
+	// Logger receives failed and dropped deliveries, on the goroutine of
+	// the Metrics (see Metrics), never on a worker. Nil disables logging.
 	Logger *slog.Logger
 	// Metrics receives a callback for every notification; see Metrics. Nil
 	// disables them.
 	Metrics Metrics
+	// ObservationQueue is how many callbacks of the Metrics and log
+	// entries may wait for the goroutine that makes them; 256 when zero.
+	// Past that they are dropped and counted.
+	ObservationQueue int
 }
 
 // Metrics receives a callback for what becomes of each notification given
-// to a Sender: exactly one of the three. The callbacks run on the
-// Sender's goroutines, or for OnDropped on the caller's, without a lock of
-// the Sender held, and must not block. Implementations must be safe for
-// concurrent use.
+// to a Sender: exactly one of the three. The callbacks run one at a time,
+// in order, on a goroutine of the Sender's own that does nothing else, and
+// never on a goroutine that delivers notifications: one that blocks holds
+// up the callbacks after it, and no delivery. Up to ObservationQueue
+// callbacks and log entries wait for that goroutine; past that they are
+// dropped and counted (SenderStats.ObservationsDropped). Stats counts
+// what happened whatever becomes of the callbacks.
 //
 // A callback that does not return normally is logged at error level, as
 // "webhook: callback did not return normally" with the fields callback,
@@ -87,8 +97,27 @@ type Metrics interface {
 	// closed while it waited.
 	OnFailed(attempts int, duration time.Duration, err error)
 	// OnDropped is called when a notification is not even queued: the
-	// queue of its webhook is full.
+	// queue of its webhook, or of its owner, is full.
 	OnDropped()
+}
+
+// SenderStats counts what a Sender did. The counts are the Sender's own:
+// they do not depend on the Metrics or the Logger.
+type SenderStats struct {
+	// Delivered, Failed and Dropped count the notifications that went as
+	// OnDelivered, OnFailed and OnDropped say.
+	Delivered, Failed, Dropped uint64
+	// AbandonedRequests counts requests of a SenderConfig.HTTPClient that
+	// had not returned a second after their Timeout: the attempt failed,
+	// and the request's goroutine was left to end by itself.
+	AbandonedRequests uint64
+	// ObservationsDropped counts callbacks of the Metrics and log entries
+	// not made because ObservationQueue were waiting; ObservationsDiscarded
+	// those still waiting when Close ran out of time.
+	ObservationsDropped, ObservationsDiscarded uint64
+	// AbandonedCallbacks is the number of callbacks (Metrics, Logger's
+	// handler, done functions) still running that Close did not wait for.
+	AbandonedCallbacks uint64
 }
 
 // Sender delivers notifications to webhooks. Notifications for one callback
@@ -97,6 +126,23 @@ type Metrics interface {
 // waiting, and a notification that waits for its next attempt holds no
 // worker: a webhook that is slow, down or asks to wait delays its own
 // notifications and fills its own share of the queue, and nothing else.
+//
+// Notifications given with SendFor belong to an owner, such as the client
+// of a VTN whose subscription they are for: an owner has at most an eighth
+// of the workers (at least one) with a request on its way, and at most an
+// eighth of what may wait in all (no less than Queue). So the webhooks of
+// one owner, however many hosts they are on, slow or hanging, take one
+// worker of the default four: it takes as many owners as there are workers
+// to hold them all, and then a notification of another owner waits at
+// most for a request's Timeout. When what may wait is full
+// in all, a notification of an owner takes the place of the newest
+// notification of the owner with the most waiting, which is dropped, if
+// that owner has more waiting: owners with a backlog do not keep out
+// those without one.
+//
+// The application's code that reports what became of a notification (the
+// Metrics, the Logger's handler, the done function of SendConfirmed) never
+// runs on a worker: see Metrics and SendConfirmed.
 //
 // Delivery is at least once while the Sender runs: a notification is sent
 // again when the webhook did not confirm it, so a webhook may see one twice.
@@ -109,39 +155,46 @@ type Sender struct {
 	client *http.Client
 	logger guard.Logger
 	// perHost and total bound the notifications that wait: for one
-	// webhook host, and for all of them.
-	perHost, total int
+	// webhook host, and for all of them. perOwner bounds those of one
+	// owner, and ownerInFlight its requests on their way.
+	perHost, total, perOwner, ownerInFlight int
+	// observe runs the Metrics and the Logger's handler; dones runs done
+	// functions. Neither is ever waited for by a worker.
+	observe, dones *ilane.Lane
 
 	mu   sync.Mutex
 	cond *sync.Cond // signalled when there is work, or nothing left
 	// closed: no more notifications are accepted. stopping: Close ran out
 	// of time, and what waits is given up on.
 	closed, stopping bool
-	lanes            map[string]*lane // by callback URL
-	hosts            map[string]*host // by host name
-	ready            []*host          // hosts with a lane ready and nothing on its way, in turn
-	waiting          int              // notifications not on their way
-	pending          int              // notifications not finished
+	lanes            map[string]*lane    // by callback URL
+	hosts            map[string]*host    // by host name
+	owners           map[string]*account // by owner, when not empty
+	ready            []*host             // hosts with a lane ready and nothing on its way, in turn
+	waiting          int                 // notifications not on their way
+	pending          int                 // notifications not finished
+	// completing counts the notifications finished whose done function
+	// has not returned yet: they still take their place in the queue, so
+	// that done functions that block cannot pile up without bound.
+	completing int
 	// running counts the goroutines of work; idle is closed when the last
 	// has ended (after Close).
 	running int
 	idle    chan struct{}
-	// calls counts the workers that are in a callback: a Close that ran
-	// out of time waits for the others, and abandons these.
-	calls guard.Calls
-	// workers are the goroutines of work, which Close waits for: a Close
-	// on one of them does not wait.
+	// workers are the goroutines of work, which Close waits for.
 	workers  goid.Set
 	stopOnce sync.Once
 	// stopped is cancelled when the workers have stopped after Close, or
 	// Close ran out of time, and ends the requests on their way.
 	stopped context.Context
 	abort   context.CancelFunc
+
+	delivered, failedCount, dropped, abandonedRequests atomic.Uint64
 }
 
 type delivery struct {
-	url, token string
-	body       []byte
+	url, token, owner string
+	body              []byte
 	// done, when not nil, is told what became of the delivery.
 	done func(error)
 
@@ -150,6 +203,10 @@ type delivery struct {
 	start    time.Time
 	wait     time.Duration
 	last     error
+	// The host and the owner whose shares the delivery holds from when it
+	// is finished until its done function has returned.
+	heldHost  *host
+	heldOwner *account
 }
 
 // lane is the notifications for one callback URL, in order. Only its head
@@ -166,34 +223,87 @@ type lane struct {
 
 // host is what the Sender keeps for one webhook host.
 type host struct {
-	name     string
-	count    int  // notifications not finished
-	waiting  int  // notifications not on their way
-	inFlight bool // one is on its way
-	ready    []*lane
+	name       string
+	count      int  // notifications not finished
+	waiting    int  // notifications not on their way
+	completing int  // finished, done function not returned
+	inFlight   bool // one is on its way
+	ready      []*lane
+}
+
+// account is what the Sender keeps for one owner.
+type account struct {
+	name                                 string
+	waiting, completing, inFlight, count int
 }
 
 // afterFunc schedules the next attempt of a notification; tests may
 // replace it.
 var afterFunc = time.AfterFunc
 
-// finish tells done what became of the delivery.
+// abandonGrace is how long after its Timeout a request of an HTTPClient of
+// the application is waited for before it is abandoned; tests may replace
+// it.
+var abandonGrace = time.Second
+
+// finish tells done what became of the delivery, on the done lane: never
+// on a worker. d holds its shares of the queue, which removed took, until
+// done has returned. Called without s.mu held.
 func (s *Sender) finish(d *delivery, err error) {
-	if d.done != nil {
-		s.logger.Call("SendConfirmed done", func() { d.done(err) })
+	if d.done == nil {
+		return
+	}
+	run := func() {
+		defer s.completed(d.heldHost, d.heldOwner)
+		d.done(err)
+	}
+	if !s.dones.Must("SendConfirmed done", run) {
+		// Close ran out of time and closed the lane: done is called here,
+		// on the caller's goroutine, which is not a worker of the Sender.
+		go s.logger.CallIsolated("SendConfirmed done", run)
 	}
 }
 
-// reports says whether reporting what became of d calls the application:
-// its done function, the Metrics or the Logger.
-func (s *Sender) reports(d *delivery) bool {
-	return d.done != nil || s.cfg.Metrics != nil || s.logger.Active()
+// completed accounts for a done function that has returned.
+func (s *Sender) completed(h *host, a *account) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.completing--
+	if h != nil {
+		h.completing--
+		if h.count == 0 && h.completing == 0 && s.hosts[h.name] == h {
+			delete(s.hosts, h.name)
+		}
+	}
+	if a != nil {
+		a.completing--
+		s.forgetOwner(a)
+	}
+	s.cond.Broadcast()
 }
 
-// metric calls a callback of the Metrics, when there are any.
+// hold makes a finished delivery with a done function keep its shares of
+// the queue until done has returned. Called with s.mu held, before the
+// delivery is removed.
+func (s *Sender) hold(d *delivery, h *host) {
+	if d.done == nil {
+		return
+	}
+	s.completing++
+	h.completing++
+	d.heldHost = h
+	if a := s.owners[d.owner]; a != nil {
+		a.completing++
+		d.heldOwner = a
+	}
+}
+
+// metric hands a callback of the Metrics to the observation lane, when
+// there are Metrics.
 func (s *Sender) metric(callback string, f func(Metrics)) {
 	if s.cfg.Metrics != nil {
-		s.logger.Call(callback, func() { f(s.cfg.Metrics) })
+		m := s.cfg.Metrics
+		s.observe.Post(callback, func() { f(m) })
 	}
 }
 
@@ -230,12 +340,21 @@ func NewSender(cfg SenderConfig) *Sender {
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
 	}
+	if cfg.ObservationQueue <= 0 {
+		cfg.ObservationQueue = 256
+	}
 	s := &Sender{
 		cfg: cfg, client: cfg.HTTPClient, logger: guard.NewLogger(cfg.Logger, "webhook"),
 		perHost: cfg.Queue, total: capacity(cfg.Queue, cfg.Workers),
-		lanes: make(map[string]*lane), hosts: make(map[string]*host),
+		lanes: make(map[string]*lane), hosts: make(map[string]*host), owners: make(map[string]*account),
 		running: cfg.Workers, idle: make(chan struct{}),
 	}
+	// The share of one owner: an eighth of the workers and of what may
+	// wait (at least one worker, and no less than Queue).
+	s.perOwner = max(s.perHost, s.total/8)
+	s.ownerInFlight = max(1, cfg.Workers/8)
+	s.observe = ilane.New(cfg.ObservationQueue, s.logger)
+	s.dones = ilane.New(1, s.logger)
 	s.cond = sync.NewCond(&s.mu)
 	s.stopped, s.abort = context.WithCancel(context.Background())
 	if s.client == nil {
@@ -400,33 +519,61 @@ func (s *Sender) Send(callbackURL, bearerToken string, body []byte) {
 }
 
 // SendConfirmed is Send for a caller that wants to know what became of the
-// notification. done is called exactly once, from another goroutine or,
-// when the notification is not even queued, from this one: with nil when
-// the webhook confirmed it, with a *RefusedError when it will never take
-// it, and otherwise with the reason it was given up on for now: its
-// attempts are used up, the queue was full, the Sender was closed. A VTN
-// uses it to keep a notification until it is delivered. done may call
-// Close (see Close).
+// notification. done is called exactly once: with nil when the webhook
+// confirmed it, with a *RefusedError when it will never take it, and
+// otherwise with the reason it was given up on for now: its attempts are
+// used up, the queue was full, the Sender was closed. A VTN uses it to
+// keep a notification until it is delivered.
+//
+// done is called on the caller's goroutine when the notification is not
+// even queued, and otherwise on a goroutine of the Sender's own that calls
+// the done functions one at a time, in the order the notifications
+// finished, and never on a worker. A notification counts against the
+// queue until its done function has returned, so done functions that
+// block fill the queue (and the Sender then drops, as for a full queue)
+// rather than holding up deliveries. done may call Close (see Close).
 func (s *Sender) SendConfirmed(callbackURL, bearerToken string, body []byte, done func(error)) {
-	d := &delivery{url: callbackURL, token: bearerToken, body: body, done: done}
+	s.SendFor("", callbackURL, bearerToken, body, done)
+}
+
+// SendFor is SendConfirmed for a notification that belongs to owner, such
+// as the client whose subscription it is for; an empty owner is none.
+// done may be nil. The notifications of one owner have at most an eighth
+// of the workers (at least one) with a request on their way, and take at
+// most an eighth of what may wait in all (no less than Queue): see Sender.
+func (s *Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, done func(error)) {
+	d := &delivery{url: callbackURL, token: bearerToken, owner: owner, body: body, done: done}
 	name := hostOf(callbackURL)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		s.finish(d, fmt.Errorf("%w: the sender", openadr.ErrClosed))
+		s.finishNow(d, fmt.Errorf("%w: the sender", openadr.ErrClosed))
 		return
 	}
 	h := s.hosts[name]
-	if (h != nil && h.waiting >= s.perHost) || s.waiting >= s.total {
+	a := s.owners[owner]
+	full := h != nil && h.waiting+h.completing >= s.perHost ||
+		a != nil && a.waiting+a.completing >= s.perOwner
+	var evicted *delivery
+	if !full && s.waiting+s.completing >= s.total {
+		// Full in all, but not for this owner: the notification takes the
+		// place of the newest of the owner that has the most waiting, if
+		// that is more than this owner has.
+		evicted = s.evict(owner, a)
+		full = evicted == nil
+	}
+	if full {
 		s.mu.Unlock()
-		s.log("webhook: queue full, notification dropped", callbackURL, nil)
-		s.metric("Metrics.OnDropped", Metrics.OnDropped)
-		s.finish(d, errors.New("webhook: the queue is full"))
+		s.drop(d, true)
 		return
 	}
 	if h == nil {
 		h = &host{name: name}
 		s.hosts[name] = h
+	}
+	if owner != "" && a == nil {
+		a = &account{name: owner}
+		s.owners[owner] = a
 	}
 	l := s.lanes[callbackURL]
 	if l == nil {
@@ -436,12 +583,89 @@ func (s *Sender) SendConfirmed(callbackURL, bearerToken string, body []byte, don
 	l.queue = append(l.queue, d)
 	h.count++
 	h.waiting++
+	if a != nil {
+		a.count++
+		a.waiting++
+	}
 	s.waiting++
 	s.pending++
 	if len(l.queue) == 1 {
 		s.readied(l)
 	}
 	s.mu.Unlock()
+	if evicted != nil {
+		s.drop(evicted, false)
+	}
+}
+
+// drop reports a notification that is dropped for a full queue: one that
+// was not queued (now) on the caller's goroutine, one that was queued on
+// the done lane.
+func (s *Sender) drop(d *delivery, now bool) {
+	s.dropped.Add(1)
+	s.log("webhook: queue full, notification dropped", d.url, nil)
+	s.metric("Metrics.OnDropped", Metrics.OnDropped)
+	err := errors.New("webhook: the queue is full")
+	if now {
+		s.finishNow(d, err)
+		return
+	}
+	s.finish(d, err)
+}
+
+// evict takes, for a notification of owner, the newest waiting
+// notification of the owner with the most waiting, when that owner has
+// more waiting than owner and one of them is behind the head of its lane.
+// Called with s.mu held.
+func (s *Sender) evict(owner string, a *account) *delivery {
+	mine := 0
+	if a != nil {
+		mine = a.waiting
+	}
+	var most *account
+	for name, v := range s.owners {
+		if name != owner && v.waiting > mine+1 && (most == nil || v.waiting > most.waiting) {
+			most = v
+		}
+	}
+	if most == nil {
+		return nil
+	}
+	var from *lane
+	for _, l := range s.lanes {
+		if n := len(l.queue); n > 1 && s.owners[l.queue[n-1].owner] == most && (from == nil || n > len(from.queue)) {
+			from = l
+		}
+	}
+	if from == nil {
+		return nil
+	}
+	n := len(from.queue)
+	d := from.queue[n-1]
+	from.queue[n-1] = nil
+	from.queue = from.queue[:n-1]
+	from.host.waiting--
+	s.waiting--
+	most.waiting--
+	s.removed(from, d)
+	return d
+}
+
+// finishNow calls done on the caller's goroutine, for a notification that
+// was not queued.
+func (s *Sender) finishNow(d *delivery, err error) {
+	if d.done != nil {
+		s.logger.Call("SendConfirmed done", func() { d.done(err) })
+	}
+}
+
+// forgetOwner drops the account of an owner with nothing left. Called with
+// s.mu held.
+func (s *Sender) forgetOwner(a *account) {
+	if a.count > 0 || a.completing > 0 || a.inFlight > 0 || s.owners[a.name] != a {
+		return
+	}
+	delete(s.owners, a.name)
 }
 
 // capacity is how many notifications may wait in all: Queue per host slot,
@@ -484,33 +708,58 @@ func (s *Sender) released(h *host) {
 }
 
 // next takes the head of the next lane that may be attempted, the hosts in
-// turn. Called with s.mu held.
+// turn, passing over a host whose next notification belongs to an owner
+// with as many requests on their way as it may have. Called with s.mu
+// held.
 func (s *Sender) next() (*lane, *delivery) {
-	if len(s.ready) == 0 {
-		return nil, nil
+	for i, h := range s.ready {
+		l := h.ready[0]
+		d := l.queue[0]
+		a := s.owners[d.owner]
+		if d.owner != "" && a != nil && a.inFlight >= s.ownerInFlight {
+			continue
+		}
+		copy(s.ready[i:], s.ready[i+1:])
+		s.ready[len(s.ready)-1] = nil
+		s.ready = s.ready[:len(s.ready)-1]
+		h.ready[0] = nil
+		h.ready = h.ready[1:]
+		h.inFlight, l.inFlight = true, true
+		h.waiting--
+		s.waiting--
+		if a != nil {
+			a.waiting--
+			a.inFlight++
+		}
+		return l, d
 	}
-	h := s.ready[0]
-	s.ready[0] = nil
-	s.ready = s.ready[1:]
-	l := h.ready[0]
-	h.ready[0] = nil
-	h.ready = h.ready[1:]
-	h.inFlight, l.inFlight = true, true
-	h.waiting--
-	s.waiting--
-	return l, l.queue[0]
+	return nil, nil
+}
+
+// landed ends the request of an owner on its way. Called with s.mu held.
+func (s *Sender) landed(d *delivery) {
+	if a := s.owners[d.owner]; a != nil {
+		a.inFlight--
+		// A worker may be waiting for this owner's turn.
+		s.cond.Broadcast()
+	}
 }
 
 // removed accounts for a notification that is finished and no longer in
 // its lane. Called with s.mu held.
-func (s *Sender) removed(l *lane) {
+func (s *Sender) removed(l *lane, d *delivery) {
 	h := l.host
+	s.hold(d, h)
 	h.count--
 	s.pending--
+	if a := s.owners[d.owner]; a != nil {
+		a.count--
+		s.forgetOwner(a)
+	}
 	if len(l.queue) == 0 && s.lanes[l.url] == l {
 		delete(s.lanes, l.url)
 	}
-	if h.count == 0 && s.hosts[h.name] == h {
+	if h.count == 0 && h.completing == 0 && s.hosts[h.name] == h {
 		delete(s.hosts, h.name)
 	}
 	if s.pending == 0 {
@@ -537,32 +786,39 @@ func (s *Sender) takeWaiting() *delivery {
 		}
 		l.host.waiting--
 		s.waiting--
-		s.removed(l)
+		if a := s.owners[d.owner]; a != nil {
+			a.waiting--
+		}
+		s.removed(l, d)
 		return d
 	}
 	return nil
 }
 
 // Close stops accepting notifications and waits until those that are queued
-// have been delivered or given up on, or until ctx ends, whichever is first.
-// When ctx ends first, the requests on their way are cancelled and what is
-// still queued is given up on without being sent, and Close returns
-// ctx.Err() once each worker has stopped or is in a callback of the
-// application (the Metrics, a done function, the Logger's handler, the
-// SenderConfig.HTTPClient). Close does not wait for such a callback: it is
-// abandoned, and its worker, once it returns, gives up what is left (done
-// and OnFailed are called for it, after Close has returned) and ends,
-// without another request. It may be called more than once and from
-// several goroutines at the same time; each call waits in the same way.
+// have been delivered or given up on, and their done functions, Metrics
+// callbacks and log entries have been made, or until ctx ends, whichever
+// is first. When ctx ends first, the requests on their way are cancelled,
+// what is still queued is given up on without being sent, the done
+// functions of what is given up are still called (on the Sender's done
+// goroutine, possibly after Close returned), callbacks of the Metrics and
+// log entries still waiting are discarded and counted, a callback that is
+// running is abandoned and counted (SenderStats.AbandonedCallbacks), and
+// Close returns ctx.Err(). The workers never run the application's code
+// other than a SenderConfig.HTTPClient, whose request is abandoned a second
+// after its Timeout or at once when Close runs out of time, so Close does
+// not wait for the application to give its workers back. It may be called
+// more than once and from several goroutines at the same time; each call
+// waits in the same way.
 //
 // Close may also be called from the Metrics callbacks, the done function of
-// SendConfirmed and the Logger's handler. On a goroutine of the Sender,
-// which it would wait for, it does not wait: it stops accepting
-// notifications and returns nil at once, and the Sender goes on, once that
-// callback has returned, until what is queued has been delivered or given
-// up on, or until ctx ends, as it does for a Close on another goroutine.
-// OnDropped, and a done function called before SendConfirmed returns, run
-// on the goroutine that called SendConfirmed: a Close there waits.
+// SendConfirmed and the Logger's handler. There, on the goroutine whose
+// calls it would wait for, it does not wait: it stops accepting
+// notifications and returns nil at once, and the Sender goes on until what
+// is queued has been delivered or given up on, or until ctx ends, as it
+// does for a Close on another goroutine. A done function called before
+// SendConfirmed returns (the notification was not queued) runs on the
+// goroutine that called SendConfirmed: a Close there waits.
 func (s *Sender) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closed {
@@ -570,65 +826,65 @@ func (s *Sender) Close(ctx context.Context) error {
 		s.cond.Broadcast()
 	}
 	s.mu.Unlock()
-	if s.workers.Has() {
+	if s.observe.Own() || s.dones.Own() {
 		go func() { _ = s.wait(ctx) }()
 		return nil
 	}
 	return s.wait(ctx)
 }
 
-// wait waits until the workers have stopped, or until ctx ends: then the
-// requests on their way are cancelled and what is still queued is given up
-// on, and it waits only for the workers that are not in a callback (the
-// Metrics, a done function, the Logger's handler, an HTTPClient of the
-// application). It returns ctx.Err() once each worker has stopped or is in
-// a callback; such a worker is abandoned: it stays counted in running and
-// calls until the callback returns, then gives up what is left and ends.
+// wait waits until the workers have stopped and the lanes are drained, or
+// until ctx ends: then the requests on their way are cancelled, what is
+// still queued is given up on, the workers (which end promptly once their
+// requests are cancelled) are waited for, and the lanes are closed with
+// what waits on them discarded.
 func (s *Sender) wait(ctx context.Context) error {
 	select {
 	case <-s.idle:
 		s.abort()
-		return nil
 	case <-ctx.Done():
+		// Give up on what is still waiting, and on the requests on their
+		// way.
+		s.stopOnce.Do(func() {
+			s.mu.Lock()
+			s.stopping = true
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+		s.abort()
+		<-s.idle
+		// What was given up on is accounted for; the lanes still end.
+		_ = s.dones.Close(ctx)
+		_ = s.observe.Close(ctx)
+		return ctx.Err()
 	}
-	// Give up on what is still waiting, and on the requests on their way.
-	s.stopOnce.Do(func() {
-		s.mu.Lock()
-		s.stopping = true
-		s.cond.Broadcast()
-		s.mu.Unlock()
-	})
-	s.abort()
-	for {
-		in, entered := s.calls.In()
-		s.mu.Lock()
-		running := s.running
-		s.mu.Unlock()
-		if running <= in {
-			return ctx.Err()
-		}
-		select {
-		case <-s.idle:
-			return ctx.Err()
-		case <-entered:
-		}
+	// The done functions of everything are on their lane now; with ctx
+	// ended, what is still there runs all the same (Must), but Close does
+	// not wait for it.
+	errDones := s.dones.Close(ctx)
+	errObserve := s.observe.Close(ctx)
+	if errDones != nil {
+		return errDones
+	}
+	return errObserve
+}
+
+// Stats returns what the Sender counted.
+func (s *Sender) Stats() SenderStats {
+	o, d := s.observe.Stats(), s.dones.Stats()
+	return SenderStats{
+		Delivered: s.delivered.Load(), Failed: s.failedCount.Load(), Dropped: s.dropped.Load(),
+		AbandonedRequests:   s.abandonedRequests.Load(),
+		ObservationsDropped: o.Dropped, ObservationsDiscarded: o.Discarded,
+		AbandonedCallbacks: o.Abandoned + d.Abandoned,
 	}
 }
 
 // work attempts notifications until the Sender is closed and nothing is
-// left, or Close ran out of time and nothing is left to give up on.
-//
-// A callback that ends a worker's goroutine with runtime.Goexit (the
-// Metrics, the done function of SendConfirmed, the Logger's handler) ends
-// that worker only: another takes its place.
+// left, or Close ran out of time and nothing is left to give up on. It
+// runs no application code but an HTTPClient's request, with a bound.
 func (s *Sender) work() {
-	returned := false
 	defer func() {
-		if !returned {
-			// The goroutine that takes its place keeps its count.
-			go s.work()
-			return
-		}
 		s.mu.Lock()
 		s.running--
 		if s.running == 0 {
@@ -654,7 +910,6 @@ func (s *Sender) work() {
 		}
 		if s.closed && (s.pending == 0 || s.stopping) {
 			s.mu.Unlock()
-			returned = true
 			return
 		}
 		s.cond.Wait()
@@ -670,20 +925,17 @@ func (s *Sender) closedError(last error) error {
 	return fmt.Errorf("%w: the sender, after: %w", openadr.ErrClosed, last)
 }
 
-// failed reports a notification that is given up on.
+// failed reports a notification that is given up on: counted, and handed
+// to the lanes.
 func (s *Sender) failed(d *delivery, attempts int, err error) {
-	if s.reports(d) {
-		defer s.calls.Enter()()
-	}
+	s.failedCount.Add(1)
 	var took time.Duration
 	if !d.start.IsZero() {
 		took = time.Since(d.start)
 	}
-	// Deferred: done is called also after a callback before it ended the
-	// goroutine.
-	defer s.finish(d, err)
 	s.log("webhook: notification not delivered", d.url, err)
 	s.metric("Metrics.OnFailed", func(m Metrics) { m.OnFailed(attempts, took, err) })
+	s.finish(d, err)
 }
 
 // attempt makes one attempt of the head of a lane, and then either
@@ -705,6 +957,7 @@ func (s *Sender) attempt(l *lane, d *delivery) {
 	s.mu.Lock()
 	h := l.host
 	l.inFlight = false
+	s.landed(d)
 	if again && s.stopping {
 		again, err = false, s.closedError(err)
 	}
@@ -717,6 +970,9 @@ func (s *Sender) attempt(l *lane, d *delivery) {
 		d.last = err
 		h.waiting++
 		s.waiting++
+		if a := s.owners[d.owner]; a != nil {
+			a.waiting++
+		}
 		l.timer = afterFunc(delay, func() { s.retry(l) })
 		s.released(h)
 		s.mu.Unlock()
@@ -728,15 +984,14 @@ func (s *Sender) attempt(l *lane, d *delivery) {
 		s.readied(l)
 	}
 	s.released(h)
-	s.removed(l)
+	s.removed(l, d)
 	s.mu.Unlock()
 
 	if err == nil {
-		if s.reports(d) {
-			defer s.calls.Enter()()
-		}
-		defer s.finish(d, nil)
-		s.metric("Metrics.OnDelivered", func(m Metrics) { m.OnDelivered(d.attempts, time.Since(d.start)) })
+		s.delivered.Add(1)
+		attempts, took := d.attempts, time.Since(d.start)
+		s.metric("Metrics.OnDelivered", func(m Metrics) { m.OnDelivered(attempts, took) })
+		s.finish(d, nil)
 		return
 	}
 	s.failed(d, d.attempts, err)
@@ -752,6 +1007,13 @@ func (s *Sender) retry(l *lane) {
 	}
 	l.timer = nil
 	s.readied(l)
+}
+
+// answer is what an attempt learned from the webhook.
+type answer struct {
+	status     int
+	retryAfter string
+	err        error
 }
 
 // post sends one request. retry says whether another attempt can help, and
@@ -770,31 +1032,59 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 	if d.token != "" {
 		req.Header.Set("Authorization", "Bearer "+d.token)
 	}
-	var resp *http.Response
-	if s.cfg.HTTPClient != nil {
-		// The application's: Close does not wait for it.
-		defer s.calls.Enter()()
+	exchange := func() answer {
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return answer{err: err}
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return answer{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 	}
-	// On a goroutine of its own: a transport of the application that
-	// panics or calls runtime.Goexit fails this attempt, and stops neither
-	// the worker nor the process.
-	if fail := guard.Isolate("SenderConfig.HTTPClient", func() { resp, err = s.client.Do(req) }); fail != nil {
-		s.logger.Report(fail)
-		return true, 0, fmt.Errorf("webhook: the HTTP client did not return normally: %v", fail.Value())
+	var ans answer
+	if s.cfg.HTTPClient == nil {
+		// The library's own client, which ends with ctx.
+		ans = exchange()
+	} else {
+		// The application's: on a goroutine of its own, so that one that
+		// panics, calls runtime.Goexit or does not end with ctx fails this
+		// attempt and holds the worker no longer than abandonGrace after
+		// ctx ends.
+		bound, stop := context.WithCancel(context.WithoutCancel(ctx))
+		defer stop()
+		timer := context.AfterFunc(ctx, func() {
+			if s.stopped.Err() != nil {
+				// Close ran out of time: at once.
+				stop()
+				return
+			}
+			t := time.AfterFunc(abandonGrace, stop)
+			context.AfterFunc(bound, func() { t.Stop() })
+		})
+		defer timer()
+		var fail *guard.Failure
+		var ok bool
+		ans, fail, ok = guard.Within(bound, "SenderConfig.HTTPClient", exchange)
+		switch {
+		case fail != nil:
+			s.report(fail)
+			return true, 0, fmt.Errorf("webhook: the HTTP client did not return normally: %v", fail.Value())
+		case !ok:
+			s.abandonedRequests.Add(1)
+			return true, 0, errors.New("webhook: the HTTP client did not return after the request's timeout")
+		}
 	}
-	if err != nil {
-		return true, 0, redactError(err, d.url)
+	if ans.err != nil {
+		return true, 0, redactError(ans.err, d.url)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+	case ans.status >= 200 && ans.status < 300:
 		return false, 0, nil
-	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout:
-		return true, retryAfter(resp.Header.Get("Retry-After"), time.Now()), fmt.Errorf("the webhook answered %d", resp.StatusCode)
+	case ans.status >= 500 || ans.status == http.StatusTooManyRequests || ans.status == http.StatusRequestTimeout:
+		return true, retryAfter(ans.retryAfter, time.Now()), fmt.Errorf("the webhook answered %d", ans.status)
 	default:
 		// A redirect, or a refusal that will not change by asking again.
-		return false, 0, fmt.Errorf("the webhook answered %d", resp.StatusCode)
+		return false, 0, fmt.Errorf("the webhook answered %d", ans.status)
 	}
 }
 
@@ -869,7 +1159,7 @@ func (e *redactedError) Error() string { return e.text }
 func (e *redactedError) Unwrap() error { return e.err }
 
 // log reports a failure without the query of the URL, which may hold a
-// secret of the subscriber.
+// secret of the subscriber, on the observation lane.
 func (s *Sender) log(msg, callbackURL string, err error) {
 	if !s.logger.Active() {
 		return
@@ -878,5 +1168,13 @@ func (s *Sender) log(msg, callbackURL string, err error) {
 	if err != nil {
 		attrs = append(attrs, slog.String("error", redactError(err, callbackURL).Error()))
 	}
-	s.logger.Warn(msg, attrs...)
+	s.observe.Post("Logger", func() { s.logger.Warn(msg, attrs...) })
+}
+
+// report logs a call of the application's code that did not return
+// normally, on the observation lane.
+func (s *Sender) report(fail *guard.Failure) {
+	if s.logger.Active() {
+		s.observe.Post("Logger", func() { s.logger.Report(fail) })
+	}
 }

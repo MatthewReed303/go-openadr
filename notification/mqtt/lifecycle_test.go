@@ -159,7 +159,7 @@ func TestSubscriberNotifyCallsClose(t *testing.T) {
 }
 
 // L10: Close called from a Metrics callback or from the Logger's handler,
-// both on the goroutine Close would otherwise wait for, returns.
+// on the goroutine of those callbacks, returns.
 func TestSubscriberCallbackCallsClose(t *testing.T) {
 	t.Run("Metrics", func(t *testing.T) {
 		broker, _ := startBroker(t)
@@ -449,8 +449,8 @@ func TestSubscriberCloseWaitsForNotify(t *testing.T) {
 	}
 }
 
-// A Metrics callback or a Logger that blocks holds up the Publish it is
-// called from, and no other.
+// A Metrics callback or a Logger that blocks holds up no Publish: they run
+// on a goroutine of their own.
 func TestPublishDoesNotWaitForAnotherPublishesCallback(t *testing.T) {
 	for _, hook := range []string{"OnDropped", "Logger"} {
 		t.Run(hook, func(t *testing.T) {
@@ -635,11 +635,11 @@ func (h *publisherHooks) OnLateAck()         { h.call("OnLateAck") }
 func (*publisherHooks) OnDisconnected(error) {}
 func (*publisherHooks) OnReceived()          {}
 
-// L10: Close called from a callback on a goroutine of the Publisher, which
-// it would wait for, returns at once; what is queued still reaches the
-// broker, and the Publisher stops once it has. OnDropped here is for a
-// notification MQTT cannot carry, which run drops; OnLateAck runs on the
-// goroutine that reads the connection, which run waits for.
+// L10: Close called from a Metrics callback, on the goroutine of the
+// callbacks, returns at once; what is queued still reaches the broker, and
+// the Publisher stops once it has. OnDropped here is for a notification
+// MQTT cannot carry, which run drops; OnLateAck is for an acknowledgement
+// the reader of the connection counts and hands over.
 func TestPublisherCallbackCallsClose(t *testing.T) {
 	for _, hook := range []string{"OnConnected", "OnPublished", "OnDropped", "OnLateAck"} {
 		t.Run(hook, func(t *testing.T) {
@@ -683,9 +683,9 @@ func TestPublisherCallbackCallsClose(t *testing.T) {
 	}
 }
 
-// L10: the same from the Logger's handler, on the goroutine that connects.
-// The context of that Close still bounds what the Publisher does after:
-// one that has ended gives up what is queued.
+// L10: the same from the Logger's handler, for an entry of the goroutine
+// that connects. The context of that Close still bounds what the
+// Publisher does after: one that has ended gives up what is queued.
 func TestPublisherLoggerCallsClose(t *testing.T) {
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -732,9 +732,11 @@ func (h *closingLog) Handle(context.Context, slog.Record) error {
 func (h *closingLog) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *closingLog) WithGroup(string) slog.Handler      { return h }
 
-// OnDropped for a full queue runs on the goroutine that called Publish,
-// which the Publisher does not wait for: a Close there waits as any other.
-func TestPublisherCloseFromOnDroppedWaits(t *testing.T) {
+// OnDropped for a full queue runs on the goroutine of the Metrics, not on
+// the caller's of Publish: a Close there returns at once, and the Publisher
+// stops as for a Close on another goroutine, giving up what is queued when
+// the context of that Close has ended.
+func TestPublisherCloseFromOnDroppedDoesNotWait(t *testing.T) {
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 	var (
@@ -747,11 +749,6 @@ func TestPublisherCloseFromOnDroppedWaits(t *testing.T) {
 		once.Do(func() {
 			<-created
 			closed <- p.Close(expired)
-			select {
-			case <-p.done:
-			default:
-				t.Error("Close from OnDropped returned before the Publisher stopped")
-			}
 		})
 	}}
 	pub, err := NewPublisher(PublisherConfig{Broker: nowhere, Queue: 1, Metrics: m})
@@ -767,17 +764,21 @@ func TestPublisherCloseFromOnDroppedWaits(t *testing.T) {
 	}
 	select {
 	case err := <-closed:
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("Close from OnDropped: %v", err)
+		if err != nil {
+			t.Errorf("Close from OnDropped: %v, want nil", err)
 		}
-	default:
-		t.Fatal("no notification was dropped")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close from OnDropped did not return")
+	}
+	within(t, "the Publisher, which gave up what was queued,", pub.done)
+	if s := pub.Stats(); s.Dropped == 0 || s.Discarded == 0 {
+		t.Errorf("Stats %+v: want the dropped and the given up counted", s)
 	}
 }
 
-// L10: a Close from OnLateAck of a Subscriber, on the goroutine that reads
-// the connection, returns once the Subscriber has stopped: the subscription
-// that waited for its answer meanwhile is given up.
+// L10: a Close from OnLateAck of a Subscriber, which does not run on the
+// goroutine that reads the connection, returns once the Subscriber has
+// stopped.
 func TestSubscriberOnLateAckCallsClose(t *testing.T) {
 	b := newStrayBroker(t)
 	var (
@@ -808,9 +809,6 @@ func TestSubscriberOnLateAckCallsClose(t *testing.T) {
 	s = sub
 	close(created)
 	within(t, "Close called from OnLateAck", returned)
-	if n := sub.Sessions(); n != 0 {
-		t.Errorf("%d sessions after a Close while subscribing", n)
-	}
 	if err := sub.Close(); err != nil {
 		t.Errorf("Close after: %v", err)
 	}

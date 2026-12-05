@@ -120,6 +120,7 @@ func TestRetry(t *testing.T) {
 		{"a create is repeated when it was refused before anything was done", "POST", []int{503, 429}, false, 3, 200},
 		{"but not when its fate is not known: a lost connection", "POST", []int{0}, false, 1, 0},
 		{"or a gateway that got no answer", "POST", []int{502}, false, 1, 502},
+		{"or a VTN whose store did not answer in time", "POST", []int{504}, false, 1, 504},
 		{"unless the caller takes that on", "POST", []int{0, 502, 504}, true, 4, 200},
 	}
 	for _, tt := range tests {

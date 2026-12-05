@@ -84,8 +84,11 @@ func TestMetricsAndRequestLog(t *testing.T) {
 	call(vtn, "PATCH", "/programs", "bl", "")
 	call(vtn, "GET", "/no/such/path", "bl", "")
 	call(vtn, "POST", "/programs", "ven", `{"programName":"x"}`)
+	settled(t, vtn)
+	// A notification is reported once it has been handed over, which may
+	// be before or after the write it is about is answered.
 	want := []string{
-		"request POST /programs", "notification MQTT CREATE PROGRAM", "response POST /programs 201",
+		"request POST /programs", "response POST /programs 201",
 		"request GET /programs/{id}", "response GET /programs/{id} 200",
 		"request GET /programs/{id}", "response GET /programs/{id} 404",
 		"request GET /programs", "response GET /programs 401",
@@ -93,8 +96,14 @@ func TestMetricsAndRequestLog(t *testing.T) {
 		"request other", "response other 404",
 		"request POST /programs", "response POST /programs 403",
 	}
-	if got := m.take(); !slices.Equal(got, want) {
+	got := m.take()
+	notes := slices.DeleteFunc(slices.Clone(got), func(e string) bool { return !strings.HasPrefix(e, "notification ") })
+	got = slices.DeleteFunc(got, func(e string) bool { return strings.HasPrefix(e, "notification ") })
+	if !slices.Equal(got, want) {
 		t.Errorf("reported\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+	if wantNotes := []string{"notification MQTT CREATE PROGRAM"}; !slices.Equal(notes, wantNotes) {
+		t.Errorf("reported the notifications %v, want %v", notes, wantNotes)
 	}
 	for _, line := range []string{
 		`level=DEBUG msg="openadr: request" op="POST /programs" status=201 duration=`,
@@ -114,6 +123,7 @@ func TestMetricsAndRequestLog(t *testing.T) {
 	if r := call(vtn, "POST", "/subscriptions", "bl", sub); r.status != 201 {
 		t.Fatalf("%d %s", r.status, r.body)
 	}
+	settled(t, vtn)
 	m.take()
 
 	// A WebSocket is answered when it opens, not when it closes.
@@ -131,6 +141,7 @@ func TestMetricsAndRequestLog(t *testing.T) {
 	}
 
 	call(vtn, "POST", "/events", "bl", `{"programID":"`+id+`"}`)
+	settled(t, vtn)
 	events := m.take()
 	for _, want := range []string{"notification WEBHOOK CREATE EVENT", "notification WEBSOCKET CREATE EVENT", "notification MQTT CREATE EVENT"} {
 		if !slices.Contains(events, want) {

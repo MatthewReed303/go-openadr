@@ -78,11 +78,15 @@ type Advertisement struct {
 	NoAuth bool
 	// OpenAPIURL is where the VTN serves its OpenAPI document, if it does.
 	OpenAPIURL string
-	// Logger receives failures to send. Nil disables logging. A handler of
-	// the Logger that does not return normally loses that entry, which is
-	// reported once more at error level, as "discovery: callback did not
-	// return normally" with the fields callback, value and stack; the
-	// Advertiser goes on.
+	// Logger receives failures to send and receive. Nil disables logging.
+	// Its handler runs on a goroutine of its own, one entry at a time,
+	// never on the goroutines that answer queries: a handler that blocks
+	// holds up the entries after it, and at most 64 of them wait; past
+	// that they are dropped and counted (AdvertiserStats). A handler that
+	// does not return normally loses that entry, which is reported once
+	// more at error level, as "discovery: callback did not return
+	// normally" with the fields callback, value and stack; the Advertiser
+	// goes on.
 	Logger *slog.Logger
 
 }
@@ -94,7 +98,9 @@ Advertisement is what a VTN announces on the local network.
 
 ```go
 type Advertiser struct {
-	// contains filtered or unexported fields
+
+	// log runs the Logger's handler, off the goroutines that answer.
+
 }
 ```
 
@@ -116,7 +122,34 @@ It does not probe for the names first: an instance or host name that another mac
 func (ad *Advertiser) Close() error
 ```
 
-Close takes the announcement back and stops answering. It may be called more than once and from several goroutines at the same time; each call returns when the Advertiser has stopped. It must not be called from the Logger's handler, which runs on the goroutines it waits for.
+Close takes the announcement back and stops answering. It may be called more than once and from several goroutines at the same time, also from the Logger's handler; each call returns when the Advertiser has stopped. It waits for the Logger's handler to take the entries that wait for it for up to 5 seconds; then it discards them (AdvertiserStats), abandons a call of the handler that is running, and returns an error that matches context.DeadlineExceeded.
+
+#### func (Advertiser) Stats
+
+```go
+func (ad *Advertiser) Stats() AdvertiserStats
+```
+
+Stats returns the counters of the Advertiser.
+
+### type AdvertiserStats
+
+```go
+type AdvertiserStats struct {
+	// SendFailures and ReceiveFailures count the messages that could not
+	// be sent, and the reads that failed, whether or not they were logged.
+	SendFailures, ReceiveFailures uint64
+	// LogEntriesDropped counts log entries not handed to the Logger
+	// because 64 entries were waiting for its handler, and
+	// LogEntriesDiscarded those still waiting when Close ran out of time.
+	LogEntriesDropped, LogEntriesDiscarded uint64
+	// AbandonedLogCalls is 1 while a call of the Logger's handler that was
+	// running when Close ran out of time has not returned.
+	AbandonedLogCalls uint64
+}
+```
+
+AdvertiserStats are the counters of an Advertiser.
 
 ### type Options
 

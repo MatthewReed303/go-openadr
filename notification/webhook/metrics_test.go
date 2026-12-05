@@ -109,15 +109,45 @@ func TestSenderMetricsDroppedAndClosed(t *testing.T) {
 		t.Errorf("got %v", got)
 	}
 	// Closed once the first attempt was answered, while the first waits
-	// for its second: it is given up on, and says why.
+	// for its second: it is given up on, and says why, unless Close ran
+	// out of time before OnFailed was called: then OnFailed is discarded,
+	// and counted.
 	close(release)
 	<-answered
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_ = s.Close(ctx)
-	got := m.wait(t, 2)
-	if got[1] != "failed after 1" || !errors.Is(m.last, openadr.ErrClosed) {
-		t.Errorf("got %v, last error %v", got, m.last)
+	if err := s.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close: %v, want the context's error", err)
+	}
+	st := s.Stats()
+	if st.Failed != 2 || st.Dropped != 1 {
+		t.Errorf("Stats: %+v, want 2 failed (the first and the waiting one) and 1 dropped", st)
+	}
+	// One that ran when Close ran out of time was abandoned, not
+	// discarded: it is reported when it returns.
+	var got []string
+	var last error
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		m.mu.Lock()
+		got, last = slices.Clone(m.events), m.last
+		m.mu.Unlock()
+		if len(got)-1+int(st.ObservationsDiscarded) >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	failed := 0
+	for _, e := range got[1:] {
+		if e != "failed after 1" && e != "failed after 0" {
+			t.Errorf("outcome %q", e)
+		}
+		failed++
+	}
+	if failed+int(st.ObservationsDiscarded) != 2 {
+		t.Errorf("%d OnFailed reported and %d discarded, want 2 in all: %v", failed, st.ObservationsDiscarded, got)
+	}
+	if failed > 0 && !errors.Is(last, openadr.ErrClosed) {
+		t.Errorf("the last error %v, want ErrClosed", last)
 	}
 }
 

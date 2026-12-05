@@ -3,6 +3,7 @@
 package discovery
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,9 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/lane"
 )
 
 // Advertisement is what a VTN announces on the local network.
@@ -43,11 +46,15 @@ type Advertisement struct {
 	NoAuth bool
 	// OpenAPIURL is where the VTN serves its OpenAPI document, if it does.
 	OpenAPIURL string
-	// Logger receives failures to send. Nil disables logging. A handler of
-	// the Logger that does not return normally loses that entry, which is
-	// reported once more at error level, as "discovery: callback did not
-	// return normally" with the fields callback, value and stack; the
-	// Advertiser goes on.
+	// Logger receives failures to send and receive. Nil disables logging.
+	// Its handler runs on a goroutine of its own, one entry at a time,
+	// never on the goroutines that answer queries: a handler that blocks
+	// holds up the entries after it, and at most 64 of them wait; past
+	// that they are dropped and counted (AdvertiserStats). A handler that
+	// does not return normally loses that entry, which is reported once
+	// more at error level, as "discovery: callback did not return
+	// normally" with the fields callback, value and stack; the Advertiser
+	// goes on.
 	Logger *slog.Logger
 
 	net network
@@ -61,11 +68,47 @@ type Advertiser struct {
 	text           []string
 	logger         guard.Logger
 
-	ports []advertisedOn
-	stop  chan struct{}
-	wg    sync.WaitGroup
-	once  sync.Once
+	// log runs the Logger's handler, off the goroutines that answer.
+	log *lane.Lane
+
+	ports    []advertisedOn
+	stop     chan struct{}
+	wg       sync.WaitGroup
+	once     sync.Once
+	closeErr error
+
+	sendFailures, receiveFailures atomic.Uint64
 }
+
+// AdvertiserStats are the counters of an Advertiser.
+type AdvertiserStats struct {
+	// SendFailures and ReceiveFailures count the messages that could not
+	// be sent, and the reads that failed, whether or not they were logged.
+	SendFailures, ReceiveFailures uint64
+	// LogEntriesDropped counts log entries not handed to the Logger
+	// because 64 entries were waiting for its handler, and
+	// LogEntriesDiscarded those still waiting when Close ran out of time.
+	LogEntriesDropped, LogEntriesDiscarded uint64
+	// AbandonedLogCalls is 1 while a call of the Logger's handler that was
+	// running when Close ran out of time has not returned.
+	AbandonedLogCalls uint64
+}
+
+// Stats returns the counters of the Advertiser.
+func (ad *Advertiser) Stats() AdvertiserStats {
+	l := ad.log.Stats()
+	return AdvertiserStats{
+		SendFailures: ad.sendFailures.Load(), ReceiveFailures: ad.receiveFailures.Load(),
+		LogEntriesDropped: l.Dropped, LogEntriesDiscarded: l.Discarded, AbandonedLogCalls: l.Abandoned,
+	}
+}
+
+// logQueue is how many log entries may wait for the Logger's handler.
+const logQueue = 64
+
+// closeTimeout is how long Close waits for the Logger's handler to take
+// the entries that wait for it.
+var closeTimeout = 5 * time.Second
 
 type advertisedOn struct {
 	link link
@@ -150,6 +193,7 @@ func Advertise(a Advertisement) (*Advertiser, error) {
 		instance: append(name{a.Instance}, serviceName...), host: name{host, "local"},
 		port: uint16(a.Port), text: text, logger: guard.NewLogger(a.Logger, "discovery"), stop: make(chan struct{}),
 	}
+	ad.log = lane.New(logQueue, ad.logger)
 	var failed error
 	for _, l := range links {
 		conn, err := network.member(l)
@@ -184,9 +228,12 @@ func Advertise(a Advertisement) (*Advertiser, error) {
 }
 
 // Close takes the announcement back and stops answering. It may be called
-// more than once and from several goroutines at the same time; each call
-// returns when the Advertiser has stopped. It must not be called from the
-// Logger's handler, which runs on the goroutines it waits for.
+// more than once and from several goroutines at the same time, also from
+// the Logger's handler; each call returns when the Advertiser has stopped.
+// It waits for the Logger's handler to take the entries that wait for it
+// for up to 5 seconds; then it discards them (AdvertiserStats), abandons a
+// call of the handler that is running, and returns an error that matches
+// context.DeadlineExceeded.
 func (ad *Advertiser) Close() error {
 	ad.once.Do(func() {
 		close(ad.stop)
@@ -196,12 +243,22 @@ func (ad *Advertiser) Close() error {
 			_ = p.conn.Close()
 		}
 		ad.wg.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		defer cancel()
+		if err := ad.log.Close(ctx); err != nil {
+			ad.closeErr = fmt.Errorf("discovery: the Logger's handler did not take what was logged in time: %w", err)
+		}
 	})
-	return nil
+	return ad.closeErr
 }
 
+// warn hands an entry to the Logger's handler, which runs on a goroutine
+// of its own.
 func (ad *Advertiser) warn(msg string, err error) {
-	ad.logger.Warn(msg, slog.Any("error", err))
+	if !ad.logger.Active() {
+		return
+	}
+	ad.log.Post("Logger", func() { ad.logger.Warn(msg, slog.Any("error", err)) })
 }
 
 // The records of the VTN on one link.
@@ -249,6 +306,7 @@ func (ad *Advertiser) send(p advertisedOn, m message, to net.Addr) {
 		_, err = p.conn.WriteTo(b, to)
 	}
 	if err != nil {
+		ad.sendFailures.Add(1)
 		select {
 		case <-ad.stop:
 		default:
@@ -272,6 +330,7 @@ func (ad *Advertiser) serve(p advertisedOn) {
 			if errors.As(err, &ne) && ne.Timeout() {
 				continue
 			}
+			ad.receiveFailures.Add(1)
 			ad.warn("discovery: cannot receive on "+p.link.name, err)
 			return
 		}
