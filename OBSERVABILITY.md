@@ -312,6 +312,9 @@ second one, or fail on its name. `Config.RetryCreates` lets the policy
 retry these too, for a caller that takes that on: where names are unique
 (programs, VENs, resources within a VEN) the second attempt is answered
 `openadr.ErrConflict`, which then means "your first attempt arrived".
+That holds while the other attempt's object exists: with `RetryCreates`,
+an object deleted between the attempts can be created again by the
+earlier attempt, when it reaches the VTN's store after the later one.
 Events, reports and subscriptions have no such guard, and a retried create
 of one can leave two.
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -192,6 +193,116 @@ func TestChaosRetryPolicy(t *testing.T) {
 	metrics.mu.Unlock()
 	t.Logf("%d connections cut; %d calls in %d attempts; %d creates answered with a conflict for their own first attempt; %d first attempts stored after their program was deleted",
 		proxy.cuts.Load(), requests, metrics.attempts.Load(), conflicts.Load(), late)
+}
+
+// With RetryCreates, a create whose answer was lost is sent again, and
+// the first attempt may reach the store after the second: here, after
+// the second attempt's program was answered and deleted. The name is
+// then free, and the first attempt creates its program.
+func TestRetriedCreateAppliedAfterDelete(t *testing.T) {
+	mem := storage.NewMemory()
+	held := &heldCreate{Collection: mem.Programs(), entered: make(chan struct{}), release: make(chan struct{})}
+	vtn := start(t, options{store: heldStore{Store: mem, programs: held}})
+	first := &answerLost{RoundTripper: vtn.HTTP.Transport, entered: held.entered, done: make(chan int, 1)}
+	t.Cleanup(func() { held.free() })
+	ctx := context.Background()
+	bl, err := client.NewBL(client.Config{
+		BaseURL: vtn.URL, HTTPClient: &http.Client{Transport: first, Timeout: 30 * time.Second},
+		Credentials:  &client.Credentials{ClientID: "bl", ClientSecret: "bl-secret", TokenURL: vtn.URL + "/auth/token"},
+		RetryPolicy:  client.NewExponentialBackoff(client.ExponentialBackoffConfig{BaseDelay: time.Millisecond, MaxDelay: time.Millisecond, MaxAttempts: 2}),
+		RetryCreates: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The first attempt reaches the store and is held there; its caller is
+	// told the connection was lost, and the second attempt creates the
+	// program.
+	p, err := bl.CreateProgram(ctx, openadr.Program{Name: "late"})
+	if err != nil {
+		t.Fatalf("creating: %v", err)
+	}
+	if _, err := bl.DeleteProgram(ctx, p.ID); err != nil {
+		t.Fatalf("deleting: %v", err)
+	}
+	held.free()
+	if status := <-first.done; status != http.StatusCreated {
+		t.Fatalf("the first attempt was answered %d", status)
+	}
+
+	all, err := mem.Programs().List(ctx, storage.ProgramFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Name != "late" || all[0].ID == p.ID {
+		t.Fatalf("the store holds %+v; want the first attempt's program, not %s", all, p.ID)
+	}
+}
+
+// heldStore is a store whose programs are a heldCreate.
+type heldStore struct {
+	storage.Store
+	programs *heldCreate
+}
+
+func (s heldStore) Programs() storage.Collection[openadr.Program, storage.ProgramFilter] {
+	return s.programs
+}
+
+// heldCreate holds the first Create of a program until it is freed.
+type heldCreate struct {
+	storage.Collection[openadr.Program, storage.ProgramFilter]
+	once, freed sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (c *heldCreate) Create(ctx context.Context, v openadr.Program) error {
+	first := false
+	c.once.Do(func() { first = true })
+	if first {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Collection.Create(ctx, v)
+}
+
+func (c *heldCreate) free() { c.freed.Do(func() { close(c.release) }) }
+
+// answerLost sends the first create of a program on, and tells its
+// caller the connection was lost once the request has reached the store.
+// The status the VTN answers it is sent on done.
+type answerLost struct {
+	http.RoundTripper
+	once    sync.Once
+	entered <-chan struct{}
+	done    chan int
+}
+
+func (a *answerLost) RoundTrip(r *http.Request) (*http.Response, error) {
+	first := false
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/programs") {
+		a.once.Do(func() { first = true })
+	}
+	if !first {
+		return a.RoundTripper.RoundTrip(r)
+	}
+	go func() {
+		resp, err := a.RoundTripper.RoundTrip(r.Clone(context.WithoutCancel(r.Context())))
+		if err != nil {
+			a.done <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		a.done <- resp.StatusCode
+	}()
+	select {
+	case <-a.entered:
+		return nil, io.ErrUnexpectedEOF
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("the first create did not reach the store")
+	}
 }
 
 // createOf is the key of the name of the program a create is for, in the

@@ -79,7 +79,9 @@ in [INTEROP.md](INTEROP.md), the security consequences in
   them, and its goroutine, for good. A client of this module does not
   repeat a create answered so unless `Config.RetryCreates` is set, which
   can then make a second event, report or subscription (a program, VEN or
-  resource of the same name is answered 409). Without a `storage.Conditional` collection, a write whose
+  resource of the same name is answered 409 while the other exists; with
+  `RetryCreates`, an object deleted between the attempts can be created
+  again by the earlier attempt). Without a `storage.Conditional` collection, a write whose
   outcome the VTN did not learn can still be applied by the store after a
   later write.
 - The notifications waiting to be handed over are bounded: those of 64
