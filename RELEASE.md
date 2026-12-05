@@ -16,6 +16,7 @@ Who notices: a program that builds a `webhook.Sender` without setting `Workers`,
 ### Tests
 
 - `notification/webhook` (`sender_internal_test.go`): `TestDefaultWorkers`. Without a configuration, 8 workers run, one owner has one of them, and 2048 notifications may wait in all, 256 of them for one owner. `TestSenderOwnerHasItsShareOfTheWorkers` now runs with the default of 8.
+- e2e (`observe_test.go`): `TestChaosRetryPolicy` counts the attempts of each create. With `RetryCreates`, the first attempt of a create that was tried again can reach the store after the second attempt's program was deleted, when its name is free again, and its program stays, as `Config.RetryCreates` and LIMITATIONS.md describe. The test required the number of programs to match the creates exactly and failed when that happened (about once in 400 runs). It now accepts such a program only for a deleted name whose create made more than one attempt, and still requires every program that was kept, no other, unique names, and a conflict only for a create that made more than one attempt.
 
 ### Documentation
 
