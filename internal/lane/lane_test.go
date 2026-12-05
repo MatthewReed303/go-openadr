@@ -242,3 +242,36 @@ func TestOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A call posted while the lane's goroutine is past half of what was
+// queued moves what still waits to the front of the queue: the calls run
+// in the order they were posted all the same.
+func TestPostPastHalfTheQueue(t *testing.T) {
+	l := lane.New(16, guard.Logger{})
+	var mu sync.Mutex
+	var got []int
+	add := func(i int) { mu.Lock(); got = append(got, i); mu.Unlock() }
+	entered, release := make(chan struct{}), make(chan struct{})
+	for i := range 8 {
+		if !l.Post("n", func() {
+			if i == 5 {
+				close(entered)
+				<-release
+			}
+			add(i)
+		}) {
+			t.Fatalf("post %d refused", i)
+		}
+	}
+	<-entered // six of eight taken
+	if !l.Post("n", func() { add(8) }) {
+		t.Fatal("post 8 refused")
+	}
+	close(release)
+	flush(t, l)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(got, []int{0, 1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Errorf("calls ran as %v", got)
+	}
+}

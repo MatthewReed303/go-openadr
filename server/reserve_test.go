@@ -4,6 +4,7 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -341,5 +342,34 @@ func TestConditionalStoreFencesUpdates(t *testing.T) {
 	}
 	if got := name(); got != "next" {
 		t.Errorf("stored name %q, want %q", got, "next")
+	}
+}
+
+// failingUpdates is a collection whose Update fails, as a store's that is
+// down.
+type failingUpdates[T, F any] struct {
+	storage.Collection[T, F]
+}
+
+func (failingUpdates[T, F]) Update(context.Context, T) error {
+	return errors.New("the store is down")
+}
+
+// A subscription whose update the store fails is answered with that
+// failure, and stays as it was.
+func TestSubscriptionUpdateThatTheStoreFails(t *testing.T) {
+	mem := storage.NewMemory()
+	store := writeStore{Store: mem, subs: failingUpdates[storage.SubscriptionRecord, storage.SubscriptionFilter]{mem.Subscriptions()}}
+	vtn := newServer(t, server.Config{Store: store, Webhooks: fakeWebhooks{}})
+	r := call(vtn, "POST", "/subscriptions", "bl", subscriptionBody)
+	if r.status != 201 {
+		t.Fatalf("create = %d %s", r.status, r.body)
+	}
+	id := r.json["id"].(string)
+	if u := call(vtn, "PUT", "/subscriptions/"+id, "bl", strings.Replace(subscriptionBody, "hook", "other", 1)); u.status != 500 {
+		t.Errorf("update the store failed = %d %s, want 500", u.status, u.body)
+	}
+	if g := call(vtn, "GET", "/subscriptions/"+id, "bl", ""); g.status != 200 || strings.Contains(g.body, "example.com/other") {
+		t.Errorf("after the failed update = %d %s, want the subscription as it was", g.status, g.body)
 	}
 }

@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/url"
@@ -21,6 +22,37 @@ func TestCapacity(t *testing.T) {
 			t.Errorf("capacity(%d, %d) = %d, want %d", tc.queue, tc.workers, got, tc.want)
 		}
 	}
+}
+
+// A notification finished after Close closed the done lane, as one that
+// SendFor evicted while Close ran may be, still has its done function
+// called, on a goroutine of its own, and gives its shares back after.
+func TestFinishAfterTheDoneLaneClosed(t *testing.T) {
+	s := NewSender(SenderConfig{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.completing++ // as hold does for a notification with a done function
+	s.mu.Unlock()
+	given := errors.New("given up")
+	got := make(chan error, 1)
+	s.finish(&delivery{done: func(err error) { got <- err }}, given)
+	select {
+	case err := <-got:
+		if err != given {
+			t.Errorf("done got %v, want %v", err, given)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the done function was not called")
+	}
+	waitFor(t, "the shares given back", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.completing == 0
+	})
 }
 
 // Retry-After is delay-seconds, digits only, or an HTTP-date (RFC 9110,

@@ -161,11 +161,9 @@ func (l *Lane) run() {
 		l.inCall = true
 		l.mu.Unlock()
 
-		if !l.invoke(c, leave) {
-			// The call ended the goroutine: invoke has started another,
-			// which owns the lane from here.
-			return
-		}
+		// A call that ends the goroutine ends run here: invoke has started
+		// another, which owns the lane from then.
+		l.invoke(c, leave)
 		l.mu.Lock()
 		l.inCall = false
 		l.done()
@@ -173,11 +171,12 @@ func (l *Lane) run() {
 	}
 }
 
-// invoke makes one call. A call that panics is reported, and invoke
-// returns true. One that ends the goroutine with runtime.Goexit makes
-// invoke start a new goroutine for the lane (leave is the end of this
-// one's), and report it; run sees false.
-func (l *Lane) invoke(c call, leave func()) (returned bool) {
+// invoke makes one call. A call that panics is reported. One that ends
+// the goroutine with runtime.Goexit makes invoke start a new goroutine for
+// the lane (leave is the end of this one's), and report it; the goroutine
+// that called invoke ends with the call.
+func (l *Lane) invoke(c call, leave func()) {
+	returned := false
 	defer func() {
 		if returned {
 			return
@@ -201,7 +200,7 @@ func (l *Lane) invoke(c call, leave func()) (returned bool) {
 		l.reportLocked(fail)
 		l.mu.Unlock()
 	}
-	return true
+	returned = true
 }
 
 // reportLocked queues the report of a call that did not return normally.
