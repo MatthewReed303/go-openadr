@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,7 +42,9 @@ func stackHas(fn string) bool {
 // notification sent after it is delivered while it blocks. Close(ctx)
 // returns ctx.Err() when ctx ends while the callback blocks; the callback
 // is counted as abandoned, and is the only goroutine of the Sender left.
-// Once it returns, nothing of the Sender is left.
+// Once it returns, nothing of the Sender is left. The second
+// notification's done function has returned before Close: one that has
+// not is a callback running too (TestSenderCloseAbandonsTwoCallbacks).
 func TestSenderCloseAbandonsACallback(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
@@ -59,7 +62,11 @@ func TestSenderCloseAbandonsACallback(t *testing.T) {
 	s.SendConfirmed(srv.URL+"/a", "", []byte("n"), nil)
 	within(t, "OnDelivered", m.entered)
 	second := make(chan error, 1)
-	s.SendConfirmed(srv.URL+"/a", "", []byte("n"), func(err error) { second <- err })
+	doneReturns := make(chan struct{})
+	s.SendConfirmed(srv.URL+"/a", "", []byte("n"), func(err error) {
+		second <- err
+		<-doneReturns
+	})
 	select {
 	case err := <-second:
 		if err != nil {
@@ -68,6 +75,10 @@ func TestSenderCloseAbandonsACallback(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a blocked OnDelivered held the only worker")
 	}
+	// The done function has told its error and not yet returned. Let it
+	// return, and wait until it has: until then it is a callback running.
+	close(doneReturns)
+	waitFor(t, "the done function to return", func() bool { return !s.dones.Running() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -128,5 +139,44 @@ func TestSenderCloseWaitsForItsOwnWork(t *testing.T) {
 	within(t, "the end of the worker", s.idle)
 	if err := <-given; err == nil {
 		t.Fatal("delivered")
+	}
+}
+
+// A callback of the Metrics and a done function that are both running
+// when Close's context ends are two callbacks abandoned, one per lane.
+// Once both return, none is.
+func TestSenderCloseAbandonsTwoCallbacks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	m := &gatedDelivered{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	doneEntered, doneReturns := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			close(m.release)
+			close(doneReturns)
+		})
+	}
+	defer release()
+	s := NewSender(SenderConfig{AllowInsecure: true, Workers: 1, Metrics: m})
+	s.SendConfirmed(srv.URL, "", []byte("n"), func(error) {
+		close(doneEntered)
+		<-doneReturns
+	})
+	within(t, "OnDelivered", m.entered)
+	within(t, "the done function", doneEntered)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Close(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close: %v, want context.Canceled", err)
+	}
+	if st := s.Stats(); st.AbandonedCallbacks != 2 || st.Delivered != 1 {
+		t.Fatalf("stats %+v; want 1 delivered and 2 callbacks abandoned", st)
+	}
+	release()
+	waitFor(t, "both callbacks to return", func() bool { return !s.observe.Running() && !s.dones.Running() })
+	if st := s.Stats(); st.AbandonedCallbacks != 0 {
+		t.Fatalf("stats %+v; want nothing abandoned once both returned", st)
 	}
 }
