@@ -177,6 +177,7 @@ func Call[T any](ctx context.Context, h *Hook, bound time.Duration, source strin
 		return outcomeOf(c.v, c.fail)
 	case <-cctx.Done():
 	}
+	atBound(c.done)
 	if !c.state.CompareAndSwap(waiting, abandoned) {
 		// It returned as the bound passed.
 		<-c.done
@@ -189,6 +190,11 @@ func Call[T any](ctx context.Context, h *Hook, bound time.Duration, source strin
 	}
 	return zero, nil, TimedOut
 }
+
+// atBound is called when a call's bound has passed, before the call is
+// abandoned, with the channel closed when it returns; the tests replace
+// it, to have the call return at that moment.
+var atBound = func(done <-chan struct{}) {}
 
 // call is one call of a hook. v and fail are set before done is closed.
 type call[T any] struct {
@@ -250,13 +256,4 @@ func Source(remoteAddr string) string {
 		return host
 	}
 	return remoteAddr
-}
-
-// Timeout returns the bound of a decision hook configured as d: def when d
-// is zero or less, at most most.
-func Timeout(d, def, most time.Duration) time.Duration {
-	if d <= 0 {
-		return def
-	}
-	return min(d, most)
 }
