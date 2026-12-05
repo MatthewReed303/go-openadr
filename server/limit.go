@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"strconv"
@@ -10,7 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-openadr/auth"
-	"github.com/otfabric/go-openadr/internal/guard"
+	"github.com/otfabric/go-openadr/internal/decide"
 )
 
 // Limiter decides whether a VTN takes a request now. It is asked once for
@@ -20,9 +21,12 @@ import (
 //
 // Implementations must be safe for concurrent use, and must not block: a
 // request that has to wait is refused, with the time to wait. Allow runs on
-// the goroutine of the request. One that panics refuses the request with
-// 500, and is logged; one that calls runtime.Goexit ends the request's
-// goroutine, and net/http closes the connection without an answer.
+// a goroutine of its own while the request waits for it, at most
+// Config.DecisionTimeout: one that has not returned by then, or that is not
+// called because as many of its calls run as the VTN lets run, refuses the
+// request with 503 (ErrDecisionTimedOut), and is counted
+// (Server.DecisionStats). One that panics or calls runtime.Goexit refuses
+// the request with 500, and is logged.
 type Limiter interface {
 	// Allow reports whether the request is taken. clientID is the client
 	// of the token, and empty for a client that did not authenticate, on a
@@ -37,20 +41,32 @@ func (s *Server) limited(w http.ResponseWriter, r *http.Request, id auth.Identit
 	if s.limiter == nil {
 		return false
 	}
-	var (
+	type answer struct {
 		ok   bool
 		wait time.Duration
-	)
-	// Until it has returned, the request is refused: a Limiter that ends
-	// the goroutine (runtime.Goexit) is reported so.
-	classify(r, OutcomeLimited, errNotReturned)
-	if fail := guard.Try("Config.Limiter", func() { ok, wait = s.limiter.Allow(id.ClientID, r.Pattern) }); fail != nil {
+	}
+	op := r.Pattern
+	a, fail, out := decide.Call(r.Context(), s.limiterHook, s.decisionTimeout, decide.Source(r.RemoteAddr), func(context.Context) answer {
+		ok, wait := s.limiter.Allow(id.ClientID, op)
+		return answer{ok, wait}
+	})
+	switch out {
+	case decide.Failed:
 		// A Limiter that panics takes nothing.
 		classify(r, OutcomeLimited, fail)
 		s.logger.Report(fail)
 		s.problem(w, r, http.StatusInternalServerError, "")
 		return true
+	case decide.TimedOut, decide.NotCalled:
+		classify(r, OutcomeDecisionTimedOut, ErrDecisionTimedOut)
+		s.problem(w, r, http.StatusServiceUnavailable, "")
+		return true
+	case decide.Ended:
+		classify(r, OutcomeDecisionEnded, ErrDecisionEnded)
+		s.problem(w, r, http.StatusServiceUnavailable, "")
+		return true
 	}
+	ok, wait := a.ok, a.wait
 	if ok {
 		classify(r, OutcomeAnswered, nil)
 		return false

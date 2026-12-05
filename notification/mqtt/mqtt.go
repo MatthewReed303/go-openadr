@@ -23,7 +23,6 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/internal/backoff"
-	"github.com/otfabric/go-openadr/internal/goid"
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/lane"
 	imqtt "github.com/otfabric/go-openadr/internal/mqtt"
@@ -41,7 +40,13 @@ type Broker struct {
 	Username string
 	Password string
 	// TLS configures a connection to an mqtts URL; the defaults of
-	// crypto/tls when nil.
+	// crypto/tls when nil. Its callbacks (VerifyPeerCertificate,
+	// GetClientCertificate and the like) run during the handshake, on a
+	// goroutine of the connection attempt's own, never on the goroutine
+	// that publishes or reads: an attempt that has not returned 30 seconds
+	// after it began, or when the Publisher or Subscriber stops, is given
+	// up and counted (AbandonedDials of Stats), and no other attempt is
+	// made until it has returned.
 	TLS *tls.Config
 	// Backoff is the wait before a second attempt to connect, doubled for
 	// each one after, up to a minute; 1 second when zero. It is also the
@@ -95,25 +100,18 @@ func pause(stop <-chan struct{}, wait time.Duration) bool {
 }
 
 // connect dials until it succeeds or stop is closed. Each failure is
-// reported once per change of its text, not once per attempt.
-func (b Broker) connect(stop <-chan struct{}, o imqtt.Options, report func(error)) *imqtt.Conn {
+// reported once per change of its text, not once per attempt. The dials are
+// made on a goroutine of their own (see dialer).
+func (b Broker) connect(stop <-chan struct{}, o imqtt.Options, report func(error), d *dialer) *imqtt.Conn {
 	wait := b.firstWait()
 	last := ""
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-stop:
-				cancel()
-			case <-done:
-			}
-		}()
-		conn, err := imqtt.Dial(ctx, b.URL, o)
-		close(done)
-		cancel()
+		conn, err := d.dial(stop, b.URL, o)
 		if err == nil {
 			return conn
+		}
+		if errors.Is(err, errStopped) {
+			return nil
 		}
 		if err.Error() != last {
 			last = err.Error()
@@ -124,6 +122,107 @@ func (b Broker) connect(stop <-chan struct{}, o imqtt.Options, report func(error
 		}
 		wait = nextWait(wait)
 	}
+}
+
+// dialTimeout bounds a connection attempt: the TCP connection, the TLS
+// handshake and the CONNECT.
+const dialTimeout = 30 * time.Second
+
+// dialBroker makes a connection to the broker; the tests replace it.
+var dialBroker = imqtt.Dial
+
+// errStopped is what dial returns when stop was closed while it waited.
+var errStopped = errors.New("mqtt: stopped")
+
+// errDialAbandoned is the error of a connection attempt that did not end
+// within dialTimeout after its context ended, and errDialRunning that of
+// one not made because such an attempt still runs.
+var (
+	errDialAbandoned = errors.New("mqtt: the connection attempt did not return within its bound, and was given up")
+	errDialRunning   = errors.New("mqtt: no connection attempt made: an earlier one that was given up has not returned")
+)
+
+// dialer makes the connection attempts of a Publisher or a Subscriber, each
+// on a goroutine of its own: the TLS handshake runs the callbacks of
+// Broker.TLS, the application's code, and one that does not return holds
+// that goroutine only. An attempt that has not returned within dialTimeout,
+// or when the Publisher or Subscriber stops, is given up and counted; while
+// it runs, no other attempt is made (at most one such goroutine), and when
+// it returns the connection it made, if any, is closed.
+type dialer struct {
+	abandoned atomic.Int64
+	total     atomic.Uint64
+}
+
+// dial makes one connection attempt, and waits for it until it ends,
+// dialTimeout passes or stop is closed.
+func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt.Conn, error) {
+	select {
+	case <-stop:
+		return nil, errStopped
+	default:
+	}
+	if d.abandoned.Load() > 0 {
+		return nil, errDialRunning
+	}
+	type result struct {
+		conn *imqtt.Conn
+		err  error
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	done := make(chan result, 1)
+	// 0: running, 1: returned, 2: abandoned.
+	var state atomic.Int32
+	go func() {
+		r := result{err: errors.New("mqtt: the connection attempt did not return normally")}
+		defer func() {
+			if !state.CompareAndSwap(0, 1) {
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+				d.abandoned.Add(-1)
+			}
+			done <- r
+		}()
+		if fail := guard.Try("Broker.TLS", func() { r.conn, r.err = dialBroker(ctx, url, o) }); fail != nil {
+			r.conn, r.err = nil, fail
+		}
+	}()
+	stopped := false
+	select {
+	case r := <-done:
+		return r.conn, r.err
+	case <-ctx.Done():
+	case <-stop:
+		stopped = true
+		cancel()
+	}
+	// The dial ends with its context, unless the application's code holds
+	// it.
+	select {
+	case r := <-done:
+		if stopped && r.conn != nil {
+			_ = r.conn.Close()
+			return nil, errStopped
+		}
+		return r.conn, r.err
+	default:
+	}
+	if !state.CompareAndSwap(0, 2) {
+		r := <-done
+		if stopped && r.conn != nil {
+			_ = r.conn.Close()
+			return nil, errStopped
+		}
+		return r.conn, r.err
+	}
+	d.abandoned.Add(1)
+	d.total.Add(1)
+	if stopped {
+		return nil, errStopped
+	}
+	return nil, errDialAbandoned
 }
 
 // Metrics receives a callback for what a Publisher or a Subscriber does.
@@ -192,9 +291,6 @@ type observer struct {
 	lane *lane.Lane
 	log  guard.Logger
 	m    Metrics
-	// in is the goroutine of lane while it is in a callback: a Close there
-	// does not wait for the lane.
-	in goid.Set
 }
 
 func newObserver(log guard.Logger, m Metrics) *observer {
@@ -206,7 +302,6 @@ func newObserver(log guard.Logger, m Metrics) *observer {
 // the lane covers the report too.
 func (o *observer) post(callback string, f func()) {
 	o.lane.Post(callback, func() {
-		defer o.in.Enter()()
 		o.log.Report(guard.Try(callback, f))
 	})
 }
@@ -282,9 +377,14 @@ type PublisherStats struct {
 	// Close ended.
 	ObservationsDiscarded uint64
 	// AbandonedCallbacks is 1 while a Metrics callback or an entry of the
-	// Logger that was in progress when the context of Close ended has not
-	// returned, 0 otherwise.
-	AbandonedCallbacks uint64
+	// Logger that was in progress when Close stopped waiting has not
+	// returned, 0 otherwise; AbandonedCallbacksTotal counts every such
+	// callback, whether or not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
+	// AbandonedDials is 1 while a connection attempt that was given up has
+	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
+	// given up (see Broker.TLS).
+	AbandonedDials, AbandonedDialsTotal uint64
 }
 
 // Publisher sends notifications to a broker, in the order they were given,
@@ -313,6 +413,8 @@ type Publisher struct {
 	obs *observer
 	// counts are what Stats returns. A pointer, as running.
 	counts *publisherCounts
+	// dialer makes the connection attempts. A pointer, as running.
+	dialer *dialer
 
 	mu     sync.Mutex
 	closed bool
@@ -338,7 +440,7 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	}
 	log := guard.NewLogger(cfg.Logger, "mqtt")
 	p := &Publisher{cfg: cfg, log: log, queue: make(chan message, cfg.Queue), stop: make(chan struct{}), done: make(chan struct{}),
-		obs: newObserver(log, cfg.Metrics), counts: &publisherCounts{}}
+		obs: newObserver(log, cfg.Metrics), counts: &publisherCounts{}, dialer: &dialer{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.running = &runContext{ctx: ctx, cancel: cancel}
 	go p.run()
@@ -381,33 +483,41 @@ func (p *Publisher) enqueue(m message) bool {
 func (p *Publisher) Stats() PublisherStats {
 	o := p.obs.lane.Stats()
 	return PublisherStats{
-		Published:             p.counts.published.Load(),
-		Dropped:               p.counts.dropped.Load(),
-		Discarded:             p.counts.discarded.Load(),
-		LateAcks:              p.counts.lateAcks.Load(),
-		ObservationsDropped:   o.Dropped,
-		ObservationsDiscarded: o.Discarded,
-		AbandonedCallbacks:    o.Abandoned,
+		Published:               p.counts.published.Load(),
+		Dropped:                 p.counts.dropped.Load(),
+		Discarded:               p.counts.discarded.Load(),
+		LateAcks:                p.counts.lateAcks.Load(),
+		ObservationsDropped:     o.Dropped,
+		ObservationsDiscarded:   o.Discarded,
+		AbandonedCallbacks:      o.Abandoned,
+		AbandonedCallbacksTotal: o.AbandonedTotal,
+		AbandonedDials:          uint64(p.dialer.abandoned.Load()),
+		AbandonedDialsTotal:     p.dialer.total.Load(),
 	}
 }
 
 // Close stops accepting notifications and waits until those that are queued
-// have reached the broker, or until ctx ends, whichever is first. When ctx
-// ends first, what is queued and a PUBLISH waiting for its acknowledgement
-// are given up and counted (Discarded of Stats), and the Publisher stops:
-// what it waits for then is its own code, bounded by the time it takes to
-// close a connection. Then Close waits, until ctx ends, for the Metrics
-// callbacks and log entries handed over before; those still waiting when ctx
-// has ended are discarded, and one in progress is abandoned (see Stats).
-// Close returns ctx.Err() when ctx ended first, and nil otherwise. It may be
-// called more than once and from several goroutines at the same time; each
-// call waits in the same way.
+// have reached the broker, or until ctx ends or 30 seconds have passed,
+// whichever is first. When the wait ends first, what is queued and a
+// PUBLISH waiting for its acknowledgement are given up and counted
+// (Discarded of Stats), a connection attempt in progress is given up
+// (AbandonedDials of Stats), and Close waits up to 5 more seconds for the
+// Publisher's goroutine to close its connection and end. Then Close waits,
+// within the same bound, for the Metrics callbacks and log entries handed
+// over before; those still waiting when it has ended are discarded, and
+// one in progress is abandoned (see Stats). Close returns ctx.Err(), or an
+// error that matches context.DeadlineExceeded when its own bound ended the
+// wait, and nil otherwise. It may be called more than once and from several
+// goroutines at the same time; each call waits in the same way.
 //
 // Close may also be called from the Metrics callbacks and the Logger's
 // handler. There it does not wait: it stops accepting notifications and
 // returns nil at once, and the Publisher goes on until what is queued has
-// reached the broker or ctx has ended, as it does for a Close on another
-// goroutine.
+// reached the broker or the wait has ended, as it does for a Close on
+// another goroutine. Close tells that it runs in such a callback by the
+// frame through which the module calls the application's code, while a
+// callback of the Publisher runs: one called at that time from a callback
+// of another component of the module does not wait either.
 func (p *Publisher) Close(ctx context.Context) error {
 	p.mu.Lock()
 	if !p.closed {
@@ -415,18 +525,29 @@ func (p *Publisher) Close(ctx context.Context) error {
 		close(p.queue)
 	}
 	p.mu.Unlock()
-	if p.obs.in.Has() {
+	if p.obs.lane.Own() {
 		go func() { _ = p.wait(ctx) }()
 		return nil
 	}
 	return p.wait(ctx)
 }
 
-// wait waits until run has ended, or until ctx ends: then what is queued,
-// and a PUBLISH waiting for its acknowledgement, are given up, and it waits
-// for run, which runs no code of the application and ends promptly. Then it
-// closes the lane of the Metrics within ctx.
+// closeLimit is the most Close and Shutdown wait, whatever their context.
+const closeLimit = 30 * time.Second
+
+// stopGrace is how long Close waits for the Publisher's goroutine once it
+// was told to stop: it closes its connection, within 2 seconds, and ends.
+const stopGrace = 5 * time.Second
+
+// wait waits until run has ended, or until ctx or closeLimit ends: then
+// what is queued, and a PUBLISH waiting for its acknowledgement, are given
+// up, and it waits for run, which then closes its connection and ends, for
+// at most stopGrace. A connection attempt in progress runs on a goroutine of
+// its own, which run does not wait for. Then it closes the lane of the
+// Metrics within ctx.
 func (p *Publisher) wait(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, closeLimit)
+	defer cancel()
 	select {
 	case <-p.done:
 	case <-ctx.Done():
@@ -434,7 +555,12 @@ func (p *Publisher) wait(ctx context.Context) error {
 			close(p.stop)
 			p.running.cancel()
 		})
-		<-p.done
+		grace := time.NewTimer(stopGrace)
+		select {
+		case <-p.done:
+		case <-grace.C:
+		}
+		grace.Stop()
 	}
 	if err := p.obs.lane.Close(ctx); err != nil {
 		return err
@@ -497,7 +623,7 @@ func (p *Publisher) publishAll() {
 			if conn == nil {
 				conn = p.cfg.connect(p.stop, o, func(err error) {
 					p.obs.warn("mqtt: cannot connect to the broker", slog.Any("error", err))
-				})
+				}, p.dialer)
 				if conn == nil {
 					return // closed while the broker was away
 				}
@@ -614,8 +740,13 @@ type SubscriberStats struct {
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
 	// Close ran out of time and have not returned: at most one Notify and
-	// one other.
-	AbandonedCallbacks uint64
+	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
+	// AbandonedDials is 1 while a connection attempt that was given up has
+	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
+	// given up (see Broker.TLS).
+	AbandonedDials, AbandonedDialsTotal uint64
 }
 
 // closeBound is how long Close waits.
@@ -645,11 +776,10 @@ type Subscriber struct {
 
 	// deliveries calls Notify, one notification at a time.
 	deliveries *lane.Lane
-	// notifying is the goroutine of deliveries while it delivers: a Close
-	// there does not wait for it.
-	notifying goid.Set
 	// obs runs the other callbacks and the Logger's entries.
 	obs *observer
+	// dialer makes the connection attempts.
+	dialer dialer
 
 	received, delivered, dropped, discarded, lateAcks atomic.Uint64
 }
@@ -735,14 +865,17 @@ func (s *Subscriber) Sessions() int {
 func (s *Subscriber) Stats() SubscriberStats {
 	d, o := s.deliveries.Stats(), s.obs.lane.Stats()
 	return SubscriberStats{
-		Received:              s.received.Load(),
-		Delivered:             s.delivered.Load(),
-		Dropped:               s.dropped.Load(),
-		Discarded:             s.discarded.Load() + d.Discarded,
-		LateAcks:              s.lateAcks.Load(),
-		ObservationsDropped:   o.Dropped,
-		ObservationsDiscarded: o.Discarded,
-		AbandonedCallbacks:    d.Abandoned + o.Abandoned,
+		Received:                s.received.Load(),
+		Delivered:               s.delivered.Load(),
+		Dropped:                 s.dropped.Load(),
+		Discarded:               s.discarded.Load() + d.Discarded,
+		LateAcks:                s.lateAcks.Load(),
+		ObservationsDropped:     o.Dropped,
+		ObservationsDiscarded:   o.Discarded,
+		AbandonedCallbacks:      d.Abandoned + o.Abandoned,
+		AbandonedCallbacksTotal: d.AbandonedTotal + o.AbandonedTotal,
+		AbandonedDials:          uint64(s.dialer.abandoned.Load()),
+		AbandonedDialsTotal:     s.dialer.total.Load(),
 	}
 }
 
@@ -755,22 +888,31 @@ func (s *Subscriber) Close() error {
 
 // Shutdown disconnects and stops the Subscriber, ends the context of
 // Notify, and waits until it has stopped and a Notify in progress has
-// returned, or until ctx ends. Notifications that were received and not
+// returned, or until ctx ends or 30 seconds have passed: past that bound
+// it does what it does when ctx ends, and returns an error that matches
+// context.DeadlineExceeded. Notifications that were received and not
 // yet handed to Notify are not: they are counted (Discarded of Stats). It
 // then waits, until ctx ends, for the Metrics callbacks and log entries
 // handed over before; those still waiting when ctx has ended are
 // discarded. When ctx ends first, a Notify or other callback in progress is
 // abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err();
 // what the Subscriber itself does to stop is its own code, which ends
-// promptly. No Notify begins after Shutdown has returned.
+// promptly; a connection attempt in progress is given up (AbandonedDials of
+// Stats). No Notify begins after Shutdown has returned.
 //
 // Shutdown and Close may be called more than once, from several goroutines
 // at the same time, and from Notify, the Metrics callbacks and the
 // Logger's handler. From one of those they do not wait for the callbacks
 // of the Subscriber, the one they are called from included: they return
 // when the Subscriber has stopped receiving, and the callbacks still
-// handed over run once the one in progress has returned.
+// handed over run once the one in progress has returned. They tell that
+// they run in such a callback by the frame through which the module calls
+// the application's code, while a callback of the Subscriber runs: one
+// called at that time from a callback of another component of the module
+// does not wait for the callbacks either.
 func (s *Subscriber) Shutdown(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, closeLimit)
+	defer cancel()
 	s.stopOnce.Do(func() {
 		close(s.stop)
 		s.cancel()
@@ -785,7 +927,7 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 			err = ctx.Err()
 		}
 	}
-	if s.notifying.Has() || s.obs.in.Has() {
+	if s.deliveries.Own() || s.obs.lane.Own() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), closeBound)
 			defer cancel()
@@ -838,7 +980,6 @@ func (s *Subscriber) receive(topic string, n openadr.Notification) {
 // deliver hands n to OnReceived and Notify, on the goroutine of
 // deliveries, unless the Subscriber was closed.
 func (s *Subscriber) deliver(topic string, n openadr.Notification) {
-	defer s.notifying.Enter()()
 	if s.stopped() {
 		s.discarded.Add(1)
 		return
@@ -881,7 +1022,7 @@ func (s *Subscriber) loop() {
 	for {
 		conn := s.cfg.connect(s.stop, o, func(err error) {
 			s.obs.warn("mqtt: cannot connect to the broker", slog.Any("error", err))
-		})
+		}, &s.dialer)
 		if conn == nil {
 			return
 		}

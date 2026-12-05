@@ -128,11 +128,9 @@ func TestHandlerAuthorizeFailures(t *testing.T) {
 	for _, mode := range []string{"panic", "goexit"} {
 		rg := newHandlerRig(t, func(context.Context, *NotificationRequest) error { stopBy(mode); return nil })
 		status, err := rg.post("tok", programNotification)
-		switch {
-		case mode == "panic" && (status != 500 || err != nil || rg.last().Outcome != NotificationRefused):
-			t.Errorf("panic: %d %v %+v", status, err, rg.last())
-		case mode == "goexit" && (err == nil || rg.last().Outcome != NotificationNotAnswered):
-			t.Errorf("goexit: %d %v %+v", status, err, rg.last())
+		// Both on Authorize's own goroutine: refused with 500.
+		if status != 500 || err != nil || rg.last().Outcome != NotificationRefused {
+			t.Errorf("%s: %d %v %+v", mode, status, err, rg.last())
 		}
 		if rg.notify.Load() != 0 {
 			t.Errorf("%s: notified", mode)

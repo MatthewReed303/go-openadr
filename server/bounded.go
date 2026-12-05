@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -56,6 +57,13 @@ func (g *gate) abandoned(owner string) {
 	g.total++
 }
 
+// running returns the number of calls given up on that have not returned.
+func (g *gate) running() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.total
+}
+
 // returned accounts for a call of owner given up on that has returned.
 func (g *gate) returned(owner string) {
 	g.mu.Lock()
@@ -70,6 +78,19 @@ func (g *gate) returned(owner string) {
 		delete(g.stuck, owner)
 	}
 	g.total--
+}
+
+// errPrepNotCalled is the error of a read of the preparation of
+// notifications that was not made (see within).
+var errPrepNotCalled = errors.New("server: the store was not read: an earlier read that did not return in time still runs, or the preparation of notifications ran out of time")
+
+// gateOf returns the gate of a read of the preparation of notifications:
+// that of Config.Now, or that of the store.
+func (s *Server) gateOf(callback string) *gate {
+	if callback == "Config.Now" {
+		return &s.nowGate
+	}
+	return &s.readGate
 }
 
 // callOutcome is what became of a bounded call.
@@ -97,30 +118,47 @@ const (
 // must not touch what the caller keeps: it returns what it has to say.
 func boundedCall[T any](s *Server, g *gate, owner string, ctx context.Context, callback string, f func(ctx context.Context) T) (T, callOutcome) {
 	var zero T
-	if !g.admit(owner) {
+	v, fail, ok, refused := within(s, g, owner, ctx, callback, func() T { return f(ctx) })
+	switch {
+	case refused:
 		return zero, callRefused
+	case fail != nil:
+		s.reportLater(fail)
+		return zero, callFailed
+	case !ok:
+		s.stats.abandoned.Add(1)
+		return zero, callAbandoned
+	}
+	return v, callReturned
+}
+
+// within is guard.Within with the budget of g: f, the application's code
+// that callback names, is called for owner on a goroutine of its own, and
+// waited for until ctx ends. It is not called (refused, counted in
+// ServerStats.CallsRefused) when ctx has ended already, or while g refuses
+// it: while an earlier call of owner that was given up on has not
+// returned, or as many of all owners as g allows. A call given up on (ok
+// false, no Failure) keeps its place in g until it returns: a call that
+// does not return costs one goroutine, and is not replaced. The caller
+// counts it.
+func within[T any](s *Server, g *gate, owner string, ctx context.Context, callback string, f func() T) (v T, fail *guard.Failure, ok, refused bool) {
+	if ctx.Err() != nil || !g.admit(owner) {
+		s.stats.refused.Add(1)
+		return v, nil, false, true
 	}
 	// 0: running, 1: returned, 2: abandoned.
 	var state atomic.Int32
-	v, fail, ok := guard.Within(ctx, callback, func() T {
+	v, fail, ok = guard.Within(ctx, callback, func() T {
 		defer func() {
 			if !state.CompareAndSwap(0, 1) {
 				// It was abandoned: the next call may be made.
 				g.returned(owner)
 			}
 		}()
-		return f(ctx)
+		return f()
 	})
-	switch {
-	case fail != nil:
-		s.reportLater(fail)
-		return zero, callFailed
-	case !ok:
-		if state.CompareAndSwap(0, 2) {
-			g.abandoned(owner)
-		}
-		s.stats.abandoned.Add(1)
-		return zero, callAbandoned
+	if fail == nil && !ok && state.CompareAndSwap(0, 2) {
+		g.abandoned(owner)
 	}
-	return v, callReturned
+	return v, fail, ok, false
 }

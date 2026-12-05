@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
@@ -38,7 +39,11 @@ type JWTConfig struct {
 	// and fetched again when a token names a key that is not known.
 	JWKSURL string
 	// HTTPClient fetches the key set; a client with a 10 second timeout
-	// when nil.
+	// when nil. A fetch is given up when it has not returned within the
+	// client's Timeout (10 seconds when it has none, at most a minute),
+	// whether or not its transport ends the request then: the validations
+	// that wait for it go on with the keys known, and no other fetch is
+	// made until it has returned (see JWTValidator.Stats).
 	HTTPClient *http.Client
 
 	// Issuer, when set, is the iss a token must have.
@@ -94,7 +99,53 @@ type JWTValidator struct {
 	fetchErr error
 	// fetching is closed when the fetch in flight ends; nil when none is.
 	fetching chan struct{}
+	// stuck is set while a fetch that was given up on has not returned:
+	// no other fetch is made meanwhile.
+	stuck bool
+
+	// clockStuck is set while a call of JWTConfig.Now made after a fetch,
+	// that was given up on, has not returned.
+	clockStuck bool
+
+	abandoned, clockAbandoned atomic.Uint64
 }
+
+// JWTStats counts the calls of the application's code a JWTValidator gave
+// up waiting for, when it fetches the key set.
+type JWTStats struct {
+	// AbandonedFetches is 1 while a fetch of the key set that had not
+	// returned within its bound (see JWTConfig.HTTPClient) has not
+	// returned, 0 otherwise: no other fetch is made until it has.
+	// AbandonedFetchesTotal counts every fetch given up on.
+	AbandonedFetches, AbandonedFetchesTotal uint64
+	// AbandonedClockCalls is 1 while a call of JWTConfig.Now made when a
+	// fetch ended, that had not returned within a second, has not
+	// returned, 0 otherwise: time.Now stands in for it meanwhile.
+	// AbandonedClockCallsTotal counts every such call given up on.
+	AbandonedClockCalls, AbandonedClockCallsTotal uint64
+}
+
+// Stats returns what the validator gave up waiting for.
+func (v *JWTValidator) Stats() JWTStats {
+	v.mu.Lock()
+	st := JWTStats{AbandonedFetchesTotal: v.abandoned.Load(), AbandonedClockCallsTotal: v.clockAbandoned.Load()}
+	if v.stuck {
+		st.AbandonedFetches = 1
+	}
+	if v.clockStuck {
+		st.AbandonedClockCalls = 1
+	}
+	v.mu.Unlock()
+	return st
+}
+
+// maxFetchTimeout is the longest a fetch of the key set is waited for,
+// whatever the timeout of JWTConfig.HTTPClient.
+const maxFetchTimeout = time.Minute
+
+// clockWait is how long the call of JWTConfig.Now made when a fetch ends is
+// waited for.
+const clockWait = time.Second
 
 // defaultFetchTimeout bounds a fetch of the key set when the HTTP client
 // has no timeout of its own.
@@ -386,7 +437,7 @@ func (v *JWTValidator) keysFor(ctx context.Context, kid string) ([]any, error) {
 	_, known := v.fetched[kid]
 	// The interval holds while the key set has never been had too:
 	// otherwise every request would wait on a provider that is down.
-	if !known && v.fetching == nil && (v.lastFetch.IsZero() || clocked && now.Sub(v.lastFetch) >= refetchAfter) {
+	if !known && v.fetching == nil && !v.stuck && (v.lastFetch.IsZero() || clocked && now.Sub(v.lastFetch) >= refetchAfter) {
 		v.fetching = make(chan struct{})
 		// The fetch is not tied to the request that asked for it: a client
 		// that goes away must not decide whether, or when, the key set is
@@ -423,16 +474,19 @@ func (v *JWTValidator) keysFor(ctx context.Context, kid string) ([]any, error) {
 // refresh fetches the key set once and closes done when it is had or the
 // fetch failed. A fetch through an HTTPClient that panics has failed; one
 // that ends the goroutine (runtime.Goexit) has failed too, and the next
-// unknown key fetches again after the interval.
+// unknown key fetches again after the interval. The fetch runs on a
+// goroutine of its own, and is given up when it has not returned within
+// its timeout (the HTTPClient's, at most maxFetchTimeout): it has failed,
+// what it returns later is discarded, and no other fetch is made until it
+// has returned.
 func (v *JWTValidator) refresh(ctx context.Context, done chan struct{}) {
 	var fetched map[string]any
 	err := errFetchNotReturned
 	defer func() {
 		// The clock is the application's (JWTConfig.Now): read on a
-		// goroutine of its own, so that one that does not return normally
-		// cannot keep the fetch from ending.
-		now := time.Now()
-		_ = guard.Isolate("JWTConfig.Now", func() { now = v.cfg.Now() })
+		// goroutine of its own, within clockWait, so that one that does not
+		// return normally, or at all, cannot keep the fetch from ending.
+		now := v.clock()
 		v.mu.Lock()
 		defer v.mu.Unlock()
 		if err != nil {
@@ -452,11 +506,85 @@ func (v *JWTValidator) refresh(ctx context.Context, done chan struct{}) {
 	if timeout <= 0 {
 		timeout = defaultFetchTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, min(timeout, maxFetchTimeout))
 	defer cancel()
-	if fail := guard.Try("JWTConfig.HTTPClient", func() { fetched, err = v.fetch(ctx) }); fail != nil {
-		fetched, err = nil, fail
+	type answer struct {
+		keys map[string]any
+		err  error
 	}
+	// 0: running, 1: returned, 2: abandoned. The state changes under
+	// v.mu, so that stuck is set before the late return clears it.
+	var state atomic.Int32
+	a, fail, ok := guard.Within(ctx, "JWTConfig.HTTPClient", func() answer {
+		defer func() {
+			v.mu.Lock()
+			if !state.CompareAndSwap(0, 1) {
+				v.stuck = false
+			}
+			v.mu.Unlock()
+		}()
+		keys, err := v.fetch(ctx)
+		return answer{keys, err}
+	})
+	switch {
+	case fail != nil:
+		fetched, err = nil, fail
+	case !ok:
+		fetched, err = nil, errFetchAbandoned
+		// stuck is set in the same critical section as the state, so that
+		// a late return, which clears it, comes after.
+		v.mu.Lock()
+		if state.CompareAndSwap(0, 2) {
+			v.stuck = true
+			v.abandoned.Add(1)
+		}
+		v.mu.Unlock()
+	default:
+		fetched, err = a.keys, a.err
+	}
+}
+
+// errFetchAbandoned is the error of a fetch of the key set that did not
+// return within its bound.
+var errFetchAbandoned = fmt.Errorf("auth: fetching the key set did not return within its bound: %w", context.DeadlineExceeded)
+
+// clock reads JWTConfig.Now on a goroutine of its own, within clockWait:
+// time.Now when it does not return normally, or in time, and while a call
+// that did not return in time still runs.
+func (v *JWTValidator) clock() time.Time {
+	v.mu.Lock()
+	stuck := v.clockStuck
+	v.mu.Unlock()
+	if stuck {
+		return time.Now()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), clockWait)
+	defer cancel()
+	// 0: running, 1: returned, 2: abandoned; changed under v.mu.
+	var state atomic.Int32
+	now, fail, ok := guard.Within(ctx, "JWTConfig.Now", func() time.Time {
+		defer func() {
+			v.mu.Lock()
+			if !state.CompareAndSwap(0, 1) {
+				v.clockStuck = false
+			}
+			v.mu.Unlock()
+		}()
+		return v.cfg.Now()
+	})
+	switch {
+	case fail != nil:
+		return time.Now()
+	case !ok:
+		v.mu.Lock()
+		if state.CompareAndSwap(0, 2) {
+			v.clockStuck = true
+			v.clockAbandoned.Add(1)
+		}
+		v.mu.Unlock()
+		return time.Now()
+	}
+	return now
 }
 
 // errFetchNotReturned is the error of a fetch of the key set that ended

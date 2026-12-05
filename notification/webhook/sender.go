@@ -28,7 +28,6 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/internal/backoff"
-	"github.com/otfabric/go-openadr/internal/goid"
 	"github.com/otfabric/go-openadr/internal/guard"
 	ilane "github.com/otfabric/go-openadr/internal/lane"
 )
@@ -110,14 +109,25 @@ type SenderStats struct {
 	// AbandonedRequests counts requests of a SenderConfig.HTTPClient that
 	// had not returned a second after their Timeout: the attempt failed,
 	// and the request's goroutine was left to end by itself.
-	AbandonedRequests uint64
+	// AbandonedRequestsRunning is how many of them have not returned yet:
+	// at most one per webhook host, and at most four times Workers in all.
+	AbandonedRequests, AbandonedRequestsRunning uint64
+	// RequestsNotMade counts attempts that failed without a request,
+	// because a request of the SenderConfig.HTTPClient to the same webhook
+	// host, or four times Workers of them in all, had been abandoned and
+	// had not returned yet. Such an attempt fails as one the webhook did
+	// not answer: the notification is attempted again, as far as Attempts
+	// lets it.
+	RequestsNotMade uint64
 	// ObservationsDropped counts callbacks of the Metrics and log entries
 	// not made because ObservationQueue were waiting; ObservationsDiscarded
 	// those still waiting when Close ran out of time.
 	ObservationsDropped, ObservationsDiscarded uint64
 	// AbandonedCallbacks is the number of callbacks (Metrics, Logger's
-	// handler, done functions) still running that Close did not wait for.
-	AbandonedCallbacks uint64
+	// handler, done functions) still running that Close did not wait for,
+	// and AbandonedCallbacksTotal counts every callback Close stopped
+	// waiting for, whether or not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 }
 
 // Sender delivers notifications to webhooks. Notifications for one callback
@@ -179,17 +189,24 @@ type Sender struct {
 	completing int
 	// running counts the goroutines of work; idle is closed when the last
 	// has ended (after Close).
-	running int
-	idle    chan struct{}
-	// workers are the goroutines of work, which Close waits for.
-	workers  goid.Set
+	running  int
+	idle     chan struct{}
 	stopOnce sync.Once
 	// stopped is cancelled when the workers have stopped after Close, or
 	// Close ran out of time, and ends the requests on their way.
 	stopped context.Context
 	abort   context.CancelFunc
 
-	delivered, failedCount, dropped, abandonedRequests atomic.Uint64
+	delivered, failedCount, dropped, abandonedRequests, requestsNotMade atomic.Uint64
+
+	// stuck counts, by webhook host, the requests of an HTTPClient of the
+	// application that were abandoned and have not returned; stuckTotal
+	// all of them. While a host has one, no request is made to it; while
+	// stuckMost run, none is made to a host that has none.
+	stuckMu    sync.Mutex
+	stuck      map[string]int
+	stuckTotal int
+	stuckMost  int
 }
 
 type delivery struct {
@@ -348,6 +365,7 @@ func NewSender(cfg SenderConfig) *Sender {
 		perHost: cfg.Queue, total: capacity(cfg.Queue, cfg.Workers),
 		lanes: make(map[string]*lane), hosts: make(map[string]*host), owners: make(map[string]*account),
 		running: cfg.Workers, idle: make(chan struct{}),
+		stuck: make(map[string]int), stuckMost: 4 * cfg.Workers,
 	}
 	// The share of one owner: an eighth of the workers and of what may
 	// wait (at least one worker, and no less than Queue).
@@ -811,14 +829,24 @@ func (s *Sender) takeWaiting() *delivery {
 // more than once and from several goroutines at the same time; each call
 // waits in the same way.
 //
+// Close waits at most 30 seconds, whatever ctx: when that bound ends the
+// wait, Close does what it does when ctx ends, and returns an error that
+// matches context.DeadlineExceeded.
+//
 // Close may also be called from the Metrics callbacks, the done function of
 // SendConfirmed and the Logger's handler. There, on the goroutine whose
 // calls it would wait for, it does not wait: it stops accepting
 // notifications and returns nil at once, and the Sender goes on until what
-// is queued has been delivered or given up on, or until ctx ends, as it
-// does for a Close on another goroutine. A done function called before
-// SendConfirmed returns (the notification was not queued) runs on the
-// goroutine that called SendConfirmed: a Close there waits.
+// is queued has been delivered or given up on, or until ctx or the bound of
+// 30 seconds ends, as it does for a Close on another goroutine. Close tells
+// that it runs in such a callback by the frame through which the module
+// calls the application's code, while a callback of the Sender runs: one
+// called at that time from a callback of another component of the module
+// does not wait either. One called on a goroutine that such a callback
+// started and waits for is not told apart, and waits within its bound. A
+// done function called before SendConfirmed returns (the notification was
+// not queued) runs on the goroutine that called SendConfirmed: a Close
+// there waits.
 func (s *Sender) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closed {
@@ -833,12 +861,17 @@ func (s *Sender) Close(ctx context.Context) error {
 	return s.wait(ctx)
 }
 
+// closeBound is the most Close waits, whatever its context.
+const closeBound = 30 * time.Second
+
 // wait waits until the workers have stopped and the lanes are drained, or
-// until ctx ends: then the requests on their way are cancelled, what is
-// still queued is given up on, the workers (which end promptly once their
-// requests are cancelled) are waited for, and the lanes are closed with
-// what waits on them discarded.
+// until ctx or closeBound ends: then the requests on their way are
+// cancelled, what is still queued is given up on, the workers (which end
+// promptly once their requests are cancelled) are waited for, and the
+// lanes are closed with what waits on them discarded.
 func (s *Sender) wait(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, closeBound)
+	defer cancel()
 	select {
 	case <-s.idle:
 		s.abort()
@@ -874,9 +907,12 @@ func (s *Sender) Stats() SenderStats {
 	o, d := s.observe.Stats(), s.dones.Stats()
 	return SenderStats{
 		Delivered: s.delivered.Load(), Failed: s.failedCount.Load(), Dropped: s.dropped.Load(),
-		AbandonedRequests:   s.abandonedRequests.Load(),
-		ObservationsDropped: o.Dropped, ObservationsDiscarded: o.Discarded,
-		AbandonedCallbacks: o.Abandoned + d.Abandoned,
+		AbandonedRequests:        s.abandonedRequests.Load(),
+		AbandonedRequestsRunning: uint64(s.stuckRunning()),
+		RequestsNotMade:          s.requestsNotMade.Load(),
+		ObservationsDropped:      o.Dropped, ObservationsDiscarded: o.Discarded,
+		AbandonedCallbacks:      o.Abandoned + d.Abandoned,
+		AbandonedCallbacksTotal: o.AbandonedTotal + d.AbandonedTotal,
 	}
 }
 
@@ -892,7 +928,6 @@ func (s *Sender) work() {
 		}
 		s.mu.Unlock()
 	}()
-	defer s.workers.Enter()()
 	s.mu.Lock()
 	for {
 		if s.stopping {
@@ -1062,14 +1097,31 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 			context.AfterFunc(bound, func() { t.Stop() })
 		})
 		defer timer()
+		host := hostOf(d.url)
+		if !s.admitRequest(host) {
+			s.requestsNotMade.Add(1)
+			return true, 0, errRequestNotMade
+		}
+		// 0: running, 1: returned, 2: abandoned.
+		var state atomic.Int32
 		var fail *guard.Failure
 		var ok bool
-		ans, fail, ok = guard.Within(bound, "SenderConfig.HTTPClient", exchange)
+		ans, fail, ok = guard.Within(bound, "SenderConfig.HTTPClient", func() answer {
+			defer func() {
+				if !state.CompareAndSwap(0, 1) {
+					s.requestReturned(host)
+				}
+			}()
+			return exchange()
+		})
 		switch {
 		case fail != nil:
 			s.report(fail)
 			return true, 0, fmt.Errorf("webhook: the HTTP client did not return normally: %v", fail.Value())
 		case !ok:
+			if state.CompareAndSwap(0, 2) {
+				s.requestAbandoned(host)
+			}
 			s.abandonedRequests.Add(1)
 			return true, 0, errors.New("webhook: the HTTP client did not return after the request's timeout")
 		}
@@ -1086,6 +1138,45 @@ func (s *Sender) post(d *delivery) (retry bool, after time.Duration, err error) 
 		// A redirect, or a refusal that will not change by asking again.
 		return false, 0, fmt.Errorf("the webhook answered %d", ans.status)
 	}
+}
+
+// errRequestNotMade is the error of an attempt made without a request,
+// because an abandoned request of the HTTPClient holds its place.
+var errRequestNotMade = errors.New("webhook: no request made: an earlier request of the HTTP client to this host, or too many in all, did not return")
+
+// admitRequest reports whether a request of the application's HTTPClient
+// may be made to host: not while one to host that was abandoned runs, nor
+// while stuckMost of them run.
+func (s *Sender) admitRequest(host string) bool {
+	s.stuckMu.Lock()
+	defer s.stuckMu.Unlock()
+	return s.stuck[host] <= 0 && s.stuckTotal < s.stuckMost
+}
+
+// requestAbandoned accounts for a request to host that was abandoned.
+func (s *Sender) requestAbandoned(host string) {
+	s.stuckMu.Lock()
+	defer s.stuckMu.Unlock()
+	s.stuck[host]++
+	s.stuckTotal++
+}
+
+// requestReturned accounts for an abandoned request to host that has
+// returned.
+func (s *Sender) requestReturned(host string) {
+	s.stuckMu.Lock()
+	defer s.stuckMu.Unlock()
+	if s.stuck[host]--; s.stuck[host] <= 0 {
+		delete(s.stuck, host)
+	}
+	s.stuckTotal--
+}
+
+// stuckRunning returns the number of abandoned requests that run.
+func (s *Sender) stuckRunning() int {
+	s.stuckMu.Lock()
+	defer s.stuckMu.Unlock()
+	return s.stuckTotal
 }
 
 // retryAfter is the wait a Retry-After field asks for (RFC 9110, section

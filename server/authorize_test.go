@@ -470,8 +470,8 @@ func TestAuthorizerNotifications(t *testing.T) {
 	}
 }
 
-// A decision that panics refuses with 500; one that calls runtime.Goexit
-// is not answered. Neither has an effect, and the VTN goes on.
+// A decision that panics or calls runtime.Goexit refuses with 500: it runs
+// on a goroutine of its own. Neither has an effect, and the VTN goes on.
 func TestAuthorizerPanicAndGoexit(t *testing.T) {
 	rg := newRig(t, server.Config{})
 	srv := httptest.NewServer(rg.vtn)
@@ -486,21 +486,14 @@ func TestAuthorizerPanicAndGoexit(t *testing.T) {
 			return nil
 		})
 		status, err := post(srv.URL+"/programs", "bl", `{"programName":"x"}`)
-		switch mode {
-		case "panic":
-			if status != 500 || err != nil {
-				t.Errorf("panic: %d %v", status, err)
-			}
-		case "goexit":
-			if err == nil {
-				t.Errorf("goexit: answered %d", status)
-			}
+		if status != 500 || err != nil {
+			t.Errorf("%s: %d %v", mode, status, err)
 		}
-		if d := rg.lastDecision(); d.Outcome != server.DecisionFailed || d.Err == nil {
+		if d := rg.lastDecision(); d.Outcome != server.DecisionFailed || d.Err == nil || d.Status != 500 {
 			t.Errorf("%s: decision %+v", mode, d)
 		}
 		rep := rg.lastReport()
-		if rep.Outcome != server.OutcomeRefused || (mode == "goexit") != (rep.Status == 0) {
+		if rep.Outcome != server.OutcomeRefused || rep.Status != 500 {
 			t.Errorf("%s: report %+v", mode, rep)
 		}
 	}
@@ -729,8 +722,8 @@ func TestValidatorFailures(t *testing.T) {
 		t.Errorf("panic: %d %v %+v", status, err, last())
 	}
 	mode.Store("goexit")
-	if _, err := post(srv.URL+"/programs", "bl", `{"programName":"x"}`); err == nil || last().Outcome != server.OutcomeValidatorFailed || last().Status != 0 {
-		t.Errorf("goexit: %v %+v", err, last())
+	if status, err := post(srv.URL+"/programs", "bl", `{"programName":"x"}`); status != 500 || err != nil || last().Outcome != server.OutcomeValidatorFailed || last().Status != 500 {
+		t.Errorf("goexit: %d %v %+v", status, err, last())
 	}
 	mode.Store("late")
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -767,7 +760,7 @@ func TestLimiterFailures(t *testing.T) {
 	for _, c := range []struct {
 		mode   string
 		status int
-	}{{"panic", 500}, {"refuse", 429}, {"goexit", 0}} {
+	}{{"panic", 500}, {"refuse", 429}, {"goexit", 500}} {
 		mem := storage.NewMemory()
 		var rep server.RequestReport
 		vtn, err := server.New(server.Config{Store: mem, Validator: tokens, TokenURL: "https://idp.example/token",

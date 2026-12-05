@@ -11,7 +11,6 @@ import (
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
-	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/server/storage"
 )
 
@@ -352,7 +351,7 @@ func storeCall[T any](o *outbox, callback string, f func(ctx context.Context) T)
 }
 
 // errNowAbandoned is the error of a Config.Now that did not return within
-// nowWait.
+// nowWait, or that was not called because one that did not still runs.
 var errNowAbandoned = errors.New("server: Config.Now did not return in time")
 
 // old reports whether d is too old to be of use, by Config.Now, which is
@@ -361,8 +360,10 @@ var errNowAbandoned = errors.New("server: Config.Now did not return in time")
 func (o *outbox) old(d storage.Delivery) (bool, error) {
 	ctx, cancel := context.WithTimeout(o.s.ctx, nowWait)
 	defer cancel()
-	old, fail, ok := guard.Within(ctx, "Config.Now", func() bool { return o.s.now().Sub(d.Created) > o.ttl })
+	old, fail, ok, refused := within(o.s, &o.s.nowGate, "", ctx, "Config.Now", func() bool { return o.s.now().Sub(d.Created) > o.ttl })
 	switch {
+	case refused:
+		return false, errNowAbandoned
 	case fail != nil:
 		o.s.reportLater(fail)
 		return false, fail
