@@ -209,7 +209,7 @@ func (o *outbox) admit(client string, d storage.Delivery) bool {
 		}
 		o.mu.Unlock()
 		if warn {
-			o.s.logger.Warn("openadr: the notifications recorded for the subscriptions of a client are at the limit; more are dropped until some are delivered",
+			o.s.warnLater("openadr: the notifications recorded for the subscriptions of a client are at the limit; more are dropped until some are delivered",
 				slog.String("subscription", d.SubscriptionID), slog.Int("deliveries", count), slog.Int("bytes", total))
 		}
 		return false
@@ -362,13 +362,13 @@ func (o *outbox) add(owner, subscriptionID, callbackURL, bearerToken string, bod
 		cancel()
 		switch {
 		case fail != nil:
-			o.s.logger.Report(fail)
+			o.s.reportLater(fail)
 			err = errNotRecorded
 		case !ok:
 			// It may be recorded yet: the loop accounts for it and takes
 			// it up then, and it is not sent now.
 			o.s.stats.abandoned.Add(1)
-			o.s.logger.Warn("openadr: a notification was not recorded in time and is sent only if it is recorded later",
+			o.s.warnLater("openadr: a notification was not recorded in time and is sent only if it is recorded later",
 				slog.String("delivery", d.ID), slog.String("subscription", d.SubscriptionID))
 			o.forget(d.ID)
 			return
@@ -380,7 +380,7 @@ func (o *outbox) add(owner, subscriptionID, callbackURL, bearerToken string, bod
 	if err != nil {
 		// It cannot be kept: it is sent all the same, once, as a VTN
 		// without an outbox would.
-		o.s.logger.Warn("openadr: a notification could not be recorded and will not survive a restart",
+		o.s.warnLater("openadr: a notification could not be recorded and will not survive a restart",
 			slog.String("delivery", d.ID), slog.String("subscription", d.SubscriptionID), slog.Any("error", err))
 		o.send(owner, callbackURL, bearerToken, body)
 		return

@@ -132,7 +132,11 @@ type SenderStats struct {
 // workers (at least one) with a request on its way, and at most half of
 // what may wait in all (no less than Queue). So the webhooks of one owner,
 // however many hosts they are on, slow or hanging, leave the other half of
-// the workers to the notifications of others.
+// the workers to the notifications of others. When what may wait is full
+// in all, a notification of an owner takes the place of the newest
+// notification of the owner with the most waiting, which is dropped, if
+// that owner has more waiting: owners with a backlog do not keep out
+// those without one.
 //
 // The application's code that reports what became of a notification (the
 // Metrics, the Logger's handler, the done function of SendConfirmed) never
@@ -544,15 +548,19 @@ func (s *Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, do
 	}
 	h := s.hosts[name]
 	a := s.owners[owner]
-	full := s.waiting+s.completing >= s.total ||
-		h != nil && h.waiting+h.completing >= s.perHost ||
+	full := h != nil && h.waiting+h.completing >= s.perHost ||
 		a != nil && a.waiting+a.completing >= s.perOwner
+	var evicted *delivery
+	if !full && s.waiting+s.completing >= s.total {
+		// Full in all, but not for this owner: the notification takes the
+		// place of the newest of the owner that has the most waiting, if
+		// that is more than this owner has.
+		evicted = s.evict(owner, a)
+		full = evicted == nil
+	}
 	if full {
 		s.mu.Unlock()
-		s.dropped.Add(1)
-		s.log("webhook: queue full, notification dropped", callbackURL, nil)
-		s.metric("Metrics.OnDropped", Metrics.OnDropped)
-		s.finishNow(d, errors.New("webhook: the queue is full"))
+		s.drop(d, true)
 		return
 	}
 	if h == nil {
@@ -581,6 +589,62 @@ func (s *Sender) SendFor(owner, callbackURL, bearerToken string, body []byte, do
 		s.readied(l)
 	}
 	s.mu.Unlock()
+	if evicted != nil {
+		s.drop(evicted, false)
+	}
+}
+
+// drop reports a notification that is dropped for a full queue: one that
+// was not queued (now) on the caller's goroutine, one that was queued on
+// the done lane.
+func (s *Sender) drop(d *delivery, now bool) {
+	s.dropped.Add(1)
+	s.log("webhook: queue full, notification dropped", d.url, nil)
+	s.metric("Metrics.OnDropped", Metrics.OnDropped)
+	err := errors.New("webhook: the queue is full")
+	if now {
+		s.finishNow(d, err)
+		return
+	}
+	s.finish(d, err)
+}
+
+// evict takes, for a notification of owner, the newest waiting
+// notification of the owner with the most waiting, when that owner has
+// more waiting than owner and one of them is behind the head of its lane.
+// Called with s.mu held.
+func (s *Sender) evict(owner string, a *account) *delivery {
+	mine := 0
+	if a != nil {
+		mine = a.waiting
+	}
+	var most *account
+	for name, v := range s.owners {
+		if name != owner && v.waiting > mine+1 && (most == nil || v.waiting > most.waiting) {
+			most = v
+		}
+	}
+	if most == nil {
+		return nil
+	}
+	var from *lane
+	for _, l := range s.lanes {
+		if n := len(l.queue); n > 1 && s.owners[l.queue[n-1].owner] == most && (from == nil || n > len(from.queue)) {
+			from = l
+		}
+	}
+	if from == nil {
+		return nil
+	}
+	n := len(from.queue)
+	d := from.queue[n-1]
+	from.queue[n-1] = nil
+	from.queue = from.queue[:n-1]
+	from.host.waiting--
+	s.waiting--
+	most.waiting--
+	s.removed(from, d)
+	return d
 }
 
 // finishNow calls done on the caller's goroutine, for a notification that

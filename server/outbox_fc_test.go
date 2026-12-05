@@ -134,9 +134,7 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 	if n := pending(t, file); n != most {
 		t.Errorf("one write recorded %d notifications, want %d", n, most)
 	}
-	if n := warnings(logs, dropped); n != 1 {
-		t.Errorf("%d warnings of notifications past the limit, want 1", n)
-	}
+	eventually(t, "one warning of notifications past the limit", func() bool { return warnings(logs, dropped) == 1 })
 	if r := call(vtn, "POST", "/programs", "bl", `{"programName":"p1"}`); r.status != 201 {
 		t.Fatalf("program: %d %s", r.status, r.body)
 	}
@@ -159,9 +157,7 @@ func TestOutboxBoundsWhatOneClientRecords(t *testing.T) {
 	if n := pending(t, file); n != most {
 		t.Errorf("after delivery a write recorded %d notifications, want %d", n, most)
 	}
-	if n := warnings(logs, dropped); n != 2 {
-		t.Errorf("%d warnings of notifications past the limit, want 2", n)
-	}
+	eventually(t, "a second warning of notifications past the limit", func() bool { return warnings(logs, dropped) == 2 })
 
 	// After a restart, what is recorded counts.
 	if err := vtn.Close(); err != nil {

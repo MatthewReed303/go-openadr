@@ -5,6 +5,7 @@ package webhook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/otfabric/go-openadr/internal/guard/guardtest"
 )
 
 // gatedHandler is a log handler whose entries at Warn and above wait for
@@ -329,4 +332,141 @@ func TestSenderBlockedDoneHoldsItsShare(t *testing.T) {
 	if st := s.Stats(); st.Dropped != 1 {
 		t.Errorf("Stats: %+v, want 1 dropped", st)
 	}
+}
+
+// When what may wait is full in all, an owner with nothing waiting takes
+// the place of the newest notification of the owner with the most waiting.
+func TestSenderFullQueueMakesRoomForAnotherOwner(t *testing.T) {
+	h := newHangingHosts(t)
+	s := NewSender(SenderConfig{AllowInsecure: true, Workers: 2, Queue: 2, Timeout: 200 * time.Millisecond, Attempts: 1})
+	h.route(s)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = s.Close(ctx)
+	}()
+	var mu sync.Mutex
+	outcomes := map[string]error{}
+	record := func(name string) func(error) {
+		return func(err error) {
+			mu.Lock()
+			outcomes[name] = err
+			mu.Unlock()
+		}
+	}
+	// Each owner: one on its way, two waiting behind it.
+	for k, owner := range []string{"a", "b"} {
+		s.SendFor(owner, "http://hang"+owner+".example/hook", "", []byte("n"), record(owner+"0"))
+		waitFor(t, "the request of "+owner, func() bool { return h.now.Load() == int32(k+1) })
+		for i := 1; i < 3; i++ {
+			s.SendFor(owner, "http://hang"+owner+".example/hook", "", []byte("n"), record(fmt.Sprint(owner, i)))
+		}
+	}
+	if st := s.Stats(); st.Dropped != 0 {
+		t.Fatalf("dropped before the queue was full: %+v", st)
+	}
+	s.SendFor("c", "http://other.example/hook", "", []byte("n"), record("c"))
+	select {
+	case <-h.other:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the notification of an owner with nothing waiting was not delivered")
+	}
+	waitFor(t, "the outcome of the newest of a or b", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return outcomes["a2"] != nil || outcomes["b2"] != nil
+	})
+	mu.Lock()
+	for _, k := range []string{"a2", "b2"} {
+		if err := outcomes[k]; err != nil && !strings.Contains(err.Error(), "queue is full") {
+			t.Errorf("%s: %v", k, err)
+		}
+	}
+	mu.Unlock()
+	if n := s.Stats().Dropped; n != 1 {
+		t.Errorf("Dropped = %d, want 1", n)
+	}
+}
+
+// When what may wait is full in all and the owner with the most waiting
+// has it all at the heads of lanes, or no owner has more waiting than the
+// sender's owner, the new notification is the one dropped.
+func TestSenderFullQueueWithoutALargerBacklog(t *testing.T) {
+	h := newHangingHosts(t)
+	// 6 may wait in all, 3 for one host or owner.
+	s := NewSender(SenderConfig{AllowInsecure: true, Workers: 2, Queue: 3, Timeout: time.Minute})
+	h.route(s)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = s.Close(ctx)
+	}()
+	// a: one on its way, three waiting, each at the head of a lane of its
+	// own (a lane's head waits while its host has a request on its way).
+	s.SendFor("a", "http://hanga.example/0", "", []byte("n"), nil)
+	waitFor(t, "the request of a", func() bool { return h.now.Load() == 1 })
+	for i := 1; i <= 3; i++ {
+		s.SendFor("a", fmt.Sprintf("http://hanga.example/%d", i), "", []byte("n"), nil)
+	}
+	// b: one on its way, two waiting behind it.
+	s.SendFor("b", "http://hangb.example/0", "", []byte("n"), nil)
+	waitFor(t, "the request of b", func() bool { return h.now.Load() == 2 })
+	s.SendFor("b", "http://hangb.example/0", "", []byte("n"), nil)
+	s.SendFor("b", "http://hangb.example/0", "", []byte("n"), nil)
+	// c: waits for a worker; now full in all.
+	s.SendFor("c", "http://hangc.example/0", "", []byte("n"), nil)
+	if n := s.Stats().Dropped; n != 0 {
+		t.Fatalf("Dropped = %d before the queue was full", n)
+	}
+	s.SendFor("d", "http://hangd.example/0", "", []byte("n"), nil)
+	if n := s.Stats().Dropped; n != 1 {
+		t.Fatalf("Dropped = %d, want 1: a has the most waiting, all at the heads of its lanes", n)
+	}
+	s.SendFor("b", "http://hangb.example/1", "", []byte("n"), nil)
+	if n := s.Stats().Dropped; n != 2 {
+		t.Fatalf("Dropped = %d, want 2: no owner has more waiting than b and one more", n)
+	}
+}
+
+// A done function that does not return before Close's context ends is
+// abandoned and counted, and Close returns the context's error.
+func TestSenderCloseAbandonsADoneFunction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	release := make(chan struct{})
+	defer close(release)
+	entered := make(chan struct{})
+	s := NewSender(SenderConfig{AllowInsecure: true})
+	s.SendConfirmed(srv.URL, "", []byte("n"), func(error) {
+		close(entered)
+		<-release
+	})
+	within(t, "the done function", entered)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close: %v, want the context's error", err)
+	}
+	if n := s.Stats().AbandonedCallbacks; n != 1 {
+		t.Errorf("AbandonedCallbacks = %d, want 1", n)
+	}
+}
+
+// An HTTPClient that panics fails the attempt, and the panic is logged.
+func TestSenderHTTPClientThatPanics(t *testing.T) {
+	h := guardtest.NewHandler()
+	client := &http.Client{Transport: stuckTransport(func(*http.Request) (*http.Response, error) { guardtest.Stop(); return nil, nil })}
+	s := NewSender(SenderConfig{AllowInsecure: true, Attempts: 1, HTTPClient: client, Logger: h.Logger()})
+	defer closeSender(t, s)
+	failed := make(chan error, 1)
+	s.SendConfirmed("http://panics.example/hook", "", []byte("n"), func(err error) { failed <- err })
+	select {
+	case err := <-failed:
+		if err == nil || !strings.Contains(err.Error(), "did not return normally") {
+			t.Errorf("the attempt: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no outcome within 5s")
+	}
+	h.WaitFailures(t, "SenderConfig.HTTPClient", 1)
 }

@@ -336,9 +336,7 @@ func TestRecordingANotificationThatFails(t *testing.T) {
 	if n := statsOf(vtn).AbandonedCalls; n != 1 {
 		t.Errorf("AbandonedCalls = %d, want 1", n)
 	}
-	if n := warnings(logs, "not recorded in time"); n != 1 {
-		t.Errorf("%d warnings of a notification not recorded in time, want 1", n)
-	}
+	eventually(t, "a warning of a notification not recorded in time", func() bool { return warnings(logs, "not recorded in time") == 1 })
 	release()
 	eventually(t, "the notification recorded late, delivered", func() bool { return len(sender.sent()) == 2 && pending(t, mem) == 0 })
 	if got := sender.sent(); !strings.Contains(got[1], `"second"`) {
