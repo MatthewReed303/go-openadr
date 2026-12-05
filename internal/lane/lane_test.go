@@ -165,23 +165,29 @@ func TestClose(t *testing.T) {
 	l.Post("block", func() { close(entered); <-release })
 	<-entered
 	extra := false
+	required := make(chan struct{})
 	l.Post("queued", func() { extra = true })
-	l.Must("queued", func() { extra = true })
+	l.Must("queued", func() { close(required) })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if err := l.Close(ctx); err != context.DeadlineExceeded {
 		t.Fatalf("Close with a blocked call: %v", err)
 	}
-	if s := l.Stats(); s.Discarded != 2 || s.Abandoned != 1 {
-		t.Errorf("stats %+v, want 2 discarded and 1 abandoned", s)
+	if s := l.Stats(); s.Discarded != 1 || s.Abandoned != 1 {
+		t.Errorf("stats %+v, want the optional call discarded and 1 abandoned", s)
 	}
 	close(release)
+	select {
+	case <-required:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a required call was not made after Close ran out of time")
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for l.Running() && time.Now().Before(deadline) {
 		runtime.Gosched()
 	}
 	if l.Running() || extra {
-		t.Errorf("running %v, a discarded call ran %v", l.Running(), extra)
+		t.Errorf("running %v, the discarded call ran %v", l.Running(), extra)
 	}
 	if s := l.Stats(); s.Abandoned != 0 {
 		t.Errorf("abandoned %d after the call returned", s.Abandoned)
@@ -220,4 +226,19 @@ func TestFlushContext(t *testing.T) {
 	}
 	close(release)
 	flush(t, l)
+}
+
+func TestOwn(t *testing.T) {
+	l := lane.New(4, guard.Logger{})
+	if l.Own() {
+		t.Error("Own on the test's goroutine")
+	}
+	got := make(chan bool, 1)
+	l.Post("own", func() { got <- l.Own() })
+	if !<-got {
+		t.Error("Own in a call of the lane: false")
+	}
+	if err := l.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }

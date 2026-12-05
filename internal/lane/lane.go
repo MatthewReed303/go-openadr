@@ -271,7 +271,8 @@ func (l *Lane) Flush(ctx context.Context) error {
 }
 
 // Close stops taking calls and waits until those queued have been made,
-// or until ctx ends: then what is still queued is discarded and counted,
+// or until ctx ends: then the optional calls still queued are discarded
+// and counted (required ones still run, after Close returned),
 // a call that is running is abandoned (counted until it returns, after
 // which the goroutine ends), and Close returns ctx.Err(). It may be called
 // more than once. Called from a call of the lane it does not wait.
@@ -289,9 +290,19 @@ func (l *Lane) Close(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	l.mu.Lock()
-	n := len(l.queue) - l.head
-	clear(l.queue[l.head:])
-	l.queue, l.head, l.optional = l.queue[:0], 0, 0
+	// Optional calls are discarded; required ones still run, after Close
+	// has returned.
+	kept := l.queue[:0]
+	n := 0
+	for _, c := range l.queue[l.head:] {
+		if c.optional {
+			n++
+		} else {
+			kept = append(kept, c)
+		}
+	}
+	clear(l.queue[len(kept):])
+	l.queue, l.head, l.optional = kept, 0, 0
 	l.finished += uint64(n)
 	l.discarded.Add(uint64(n))
 	if l.running && l.inCall {
@@ -318,3 +329,7 @@ func (l *Lane) Stats() Stats {
 	}
 	return s
 }
+
+// Own reports whether the caller runs on the lane's goroutine: in one of
+// its calls.
+func (l *Lane) Own() bool { return l.own.Has() }
