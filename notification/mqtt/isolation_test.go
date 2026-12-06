@@ -213,7 +213,13 @@ func TestSubscriberGoroutinesBoundedAcrossReconnects(t *testing.T) {
 		broker.DropClients()
 		eventually(t, "a new session", func() bool { return s.Sessions() == i+2 })
 		pub.Publish("events/create", []byte(eventNotification))
-		eventually(t, "the notification at the broker", func() bool { return len(broker.Published()) >= i+2 })
+		// Wait for the subscriber's delivery, not the broker log: the broker
+		// logs a message before it writes it to the subscriber, and the log
+		// also counts a publisher's resend of a message it did not see
+		// acknowledged. Dropping clients on the log alone can close the
+		// connection before the subscriber has read the message, and with
+		// clean sessions that message is missed, as documented.
+		eventually(t, "the notification received", func() bool { return s.Stats().Received >= uint64(i+2) })
 	}
 	eventually(t, "as many goroutines as before the reconnects", func() bool { return runtime.NumGoroutine() <= before+2 })
 	eventually(t, "every notification received", func() bool { return s.Stats().Received >= cycles+1 })
