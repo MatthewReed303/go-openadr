@@ -25,8 +25,8 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/client"
+	"github.com/otfabric/go-openadr/internal/appframe"
 	"github.com/otfabric/go-openadr/internal/backoff"
-	"github.com/otfabric/go-openadr/internal/goid"
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/lane"
 )
@@ -109,8 +109,9 @@ type Stats struct {
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
 	// Close ran out of time and have not returned: at most one Notify and
-	// one other.
-	AbandonedCallbacks uint64
+	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 }
 
 // observations is the most Metrics callbacks and log entries that wait.
@@ -118,6 +119,9 @@ const observations = 256
 
 // closeBound is how long Close waits.
 const closeBound = 5 * time.Second
+
+// closeLimit is the most Shutdown waits, whatever its context.
+const closeLimit = 30 * time.Second
 
 // Subscriber receives the notifications a VTN sends over a WebSocket. It
 // keeps the connection up: when it is lost, it connects again.
@@ -143,12 +147,9 @@ type Subscriber struct {
 	// deliveries calls Notify, one notification at a time; obs the other
 	// callbacks and the Logger's entries.
 	deliveries, obs *lane.Lane
-	// callbacks are the goroutines of deliveries and obs while in a call:
-	// a Close there does not wait for them.
-	callbacks goid.Set
-	// runner is the goroutine of run, on which Dial runs: a Close called
-	// there does not wait for it.
-	runner atomic.Uint64
+	// dialing is set while run calls Dial: a Shutdown called from the
+	// application's code meanwhile does not wait for run.
+	dialing atomic.Bool
 
 	received, delivered, dropped, discarded atomic.Uint64
 }
@@ -224,13 +225,14 @@ func (s *Subscriber) Sessions() int {
 func (s *Subscriber) Stats() Stats {
 	d, o := s.deliveries.Stats(), s.obs.Stats()
 	return Stats{
-		Received:              s.received.Load(),
-		Delivered:             s.delivered.Load(),
-		Dropped:               s.dropped.Load(),
-		Discarded:             s.discarded.Load() + d.Discarded,
-		ObservationsDropped:   o.Dropped,
-		ObservationsDiscarded: o.Discarded,
-		AbandonedCallbacks:    d.Abandoned + o.Abandoned,
+		Received:                s.received.Load(),
+		Delivered:               s.delivered.Load(),
+		Dropped:                 s.dropped.Load(),
+		Discarded:               s.discarded.Load() + d.Discarded,
+		ObservationsDropped:     o.Dropped,
+		ObservationsDiscarded:   o.Discarded,
+		AbandonedCallbacks:      d.Abandoned + o.Abandoned,
+		AbandonedCallbacksTotal: d.AbandonedTotal + o.AbandonedTotal,
 	}
 }
 
@@ -243,7 +245,9 @@ func (s *Subscriber) Close() error {
 
 // Shutdown disconnects and stops the Subscriber, ends the context of
 // Notify, and waits until it has stopped and a Notify in progress has
-// returned, or until ctx ends. Notifications that were received and not
+// returned, or until ctx ends or 30 seconds have passed: past that bound
+// it does what it does when ctx ends, and returns an error that matches
+// context.DeadlineExceeded. Notifications that were received and not
 // yet handed to Notify are not: they are counted (Discarded of Stats). It
 // then waits, until ctx ends, for the Metrics callbacks and log entries
 // handed over before; those still waiting when ctx has ended are
@@ -258,8 +262,13 @@ func (s *Subscriber) Close() error {
 // of the Subscriber, the one they are called from included: from Dial they
 // return at once, and from the others when the Subscriber has stopped
 // receiving; the callbacks still handed over run once the one in progress
-// has returned.
+// has returned. They tell that they run in such a callback by the frame
+// through which the module calls the application's code, while Dial or a
+// callback of the Subscriber runs: one called at that time from a callback
+// of another component of the module is taken for one of those.
 func (s *Subscriber) Shutdown(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, closeLimit)
+	defer cancel()
 	s.mu.Lock()
 	select {
 	case <-s.stop:
@@ -272,7 +281,8 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 	if stream != nil {
 		_ = stream.Close()
 	}
-	if me := goid.ID(); me != 0 && me == s.runner.Load() {
+	inside := appframe.Inside()
+	if inside && s.dialing.Load() {
 		// Dial, on the goroutine that Shutdown would wait for: it stops
 		// once Dial has returned.
 		go func() {
@@ -292,7 +302,7 @@ func (s *Subscriber) Shutdown(ctx context.Context) error {
 			err = ctx.Err()
 		}
 	}
-	if s.callbacks.Has() {
+	if inside && (s.deliveries.Own() || s.obs.Own()) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), closeBound)
 			defer cancel()
@@ -334,7 +344,6 @@ func (s *Subscriber) receive(n openadr.Notification) {
 // deliver hands n to OnReceived and Notify, on the goroutine of
 // deliveries, unless the Subscriber was closed.
 func (s *Subscriber) deliver(n openadr.Notification) {
-	defer s.callbacks.Enter()()
 	if s.stopped() {
 		s.discarded.Add(1)
 		return
@@ -368,7 +377,6 @@ func (s *Subscriber) stopped() bool {
 // that a Flush or Close of the lane covers the report too.
 func (s *Subscriber) post(callback string, f func()) {
 	s.obs.Post(callback, func() {
-		defer s.callbacks.Enter()()
 		s.log.Report(guard.Try(callback, f))
 	})
 }
@@ -408,7 +416,6 @@ func (s *Subscriber) run() {
 }
 
 func (s *Subscriber) loop() {
-	s.runner.Store(goid.ID())
 	ctx := s.ctx
 
 	wait, last := s.cfg.Backoff, ""
@@ -418,7 +425,13 @@ func (s *Subscriber) loop() {
 			stream *client.NotificationStream
 			err    error
 		)
-		if fail := guard.Try("Dial", func() { stream, err = s.cfg.Dial(dialCtx) }); fail != nil {
+		s.dialing.Store(true)
+		fail := func() *guard.Failure {
+			// Also when Dial ends the goroutine (runtime.Goexit).
+			defer s.dialing.Store(false)
+			return guard.Try("Dial", func() { stream, err = s.cfg.Dial(dialCtx) })
+		}()
+		if fail != nil {
 			if s.log.Active() {
 				s.post("Logger", func() { s.log.Report(fail) })
 			}

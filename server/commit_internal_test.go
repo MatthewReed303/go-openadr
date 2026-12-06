@@ -45,7 +45,7 @@ func commitServer(h *guardtest.Handler) *Server {
 func TestCommitOfAStoreThatGoexits(t *testing.T) {
 	s := commitServer(guardtest.NewHandler())
 	released := false
-	abandoned, fail, err := s.commit(context.Background(), func() { released = true },
+	abandoned, fail, err := s.commit(context.Background(), "o", func() { released = true },
 		func(context.Context) error { runtime.Goexit(); return nil },
 		func(error) { t.Error("later was called for a write that was not given up on") })
 	if abandoned || err != nil || fail == nil || fail.Value() != any(guard.Goexit) || !released {
@@ -66,7 +66,7 @@ func TestCommitOfAStoreThatFailsAfterItWasGivenUp(t *testing.T) {
 			cancel()
 			proceed, released := make(chan struct{}), make(chan struct{})
 			later := make(chan error, 1)
-			abandoned, fail, err := s.commit(ctx, func() { close(released) }, func(context.Context) error {
+			abandoned, fail, err := s.commit(ctx, "o", func() { close(released) }, func(context.Context) error {
 				<-proceed
 				if mode == "panic" {
 					panic("stopped by test")
@@ -113,7 +113,7 @@ func TestCommitOfAStoreThatReturnsAsItsTimeRunsOut(t *testing.T) {
 	defer cancel()
 	stored := errors.New("stored, late")
 	released := false
-	abandoned, fail, err := s.commit(ctx, func() { released = true },
+	abandoned, fail, err := s.commit(ctx, "o", func() { released = true },
 		func(context.Context) error { cancel(); return stored },
 		func(error) { t.Error("later was called for a write that was not given up on") })
 	if abandoned || fail != nil || err != stored || !released || s.stats.uncertain.Load() != 0 {

@@ -42,6 +42,7 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/auth"
+	"github.com/otfabric/go-openadr/internal/decide"
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/lane"
 	"github.com/otfabric/go-openadr/internal/wire"
@@ -54,7 +55,8 @@ type Config struct {
 	// Store holds the VTN's objects. Required.
 	Store storage.Store
 	// Validator resolves bearer tokens. Required, except for a VTN that
-	// only serves clients that do not authenticate (AllowAnonymous).
+	// only serves clients that do not authenticate (AllowAnonymous). It is
+	// called on a goroutine of its own, within DecisionTimeout.
 	Validator auth.Validator
 	// TokenURL is the OAuth2 token endpoint that GET /auth/server announces
 	// to clients. Required with a Validator, and an absolute http or https
@@ -126,7 +128,8 @@ type Config struct {
 	// Limiter decides, for every request of a client it has identified,
 	// whether the VTN takes it now; see Limiter and NewRateLimiter. A
 	// request it refuses is answered 429 with a Retry-After header, which
-	// the clients of this module honour. Nil takes every request.
+	// the clients of this module honour. Nil takes every request. It is
+	// called on a goroutine of its own, within DecisionTimeout.
 	Limiter Limiter
 	// NotifyReads makes the VTN notify the subscribers that asked for the
 	// operation READ whenever an object is read, by ID or in a search.
@@ -189,6 +192,15 @@ type Config struct {
 	// mechanism are dropped and counted. 10 seconds when zero or less. See
 	// ServerStats.
 	NotificationTimeout time.Duration
+	// DecisionTimeout bounds each call of a decision hook on the path of a
+	// request: the Validator, the Limiter, the Authorizer (deciding about
+	// a request) and the Verify of Webhooks (all the callback URLs of one
+	// subscription together), whatever the request's context. A decision
+	// not had within it is refused: the request is answered 503 with
+	// ErrDecisionTimedOut, and the call is abandoned and counted (see
+	// DecisionStats). DefaultDecisionTimeout when zero or less; more than
+	// MaxDecisionTimeout is a configuration error.
+	DecisionTimeout time.Duration
 }
 
 // WebhookSender is what the VTN needs to notify by webhook. *webhook.Sender
@@ -199,11 +211,14 @@ type WebhookSender interface {
 	// decision point, which must refuse a URL the VTN must not send to
 	// (webhook.Sender refuses what is not https or not public). Its error
 	// is shown to the client that named the URL. It is called on a
-	// goroutine of the VTN, with the request's context; one that does not
-	// return normally (a panic, runtime.Goexit) is logged (see
-	// Config.Logger) and the URL is refused as one that "could not be
-	// verified". A subscription whose client went away before every URL
-	// was verified is not stored.
+	// goroutine of its own, with the request's context and a deadline of
+	// Config.DecisionTimeout for all the URLs of a subscription together;
+	// one that does not return normally (a panic, runtime.Goexit) is logged
+	// (see Config.Logger) and the URL is refused as one that "could not be
+	// verified". One that has not returned by then, or is not called
+	// because as many calls of Verify run as the VTN lets run, refuses the
+	// subscription with ErrDecisionTimedOut (503). A subscription whose
+	// client went away before every URL was verified is not stored.
 	Verify(ctx context.Context, callbackURL string) error
 	// Send delivers a notification in the background and returns at once.
 	// bearerToken is empty when the subscription has none. It is called on
@@ -308,6 +323,16 @@ type Server struct {
 	// The gates of the application's code the VTN gives up on (see gate):
 	// the senders of webhooks by owner, the rest for all at once.
 	webhookGate, mqttGate, addGate, outboxGate, senderGate gate
+	// readGate and nowGate bound the store reads of the preparation of
+	// notifications and the calls of Config.Now; decisionGate the
+	// Authorizer's decisions about notifications, by subscriber;
+	// commitGate the store calls of writes, by object.
+	readGate, nowGate, decisionGate, commitGate gate
+
+	// decisionTimeout is Config.DecisionTimeout, and the hooks the
+	// decision hooks of requests (see decide.Hook).
+	decisionTimeout                                        time.Duration
+	validatorHook, limiterHook, authorizerHook, verifyHook *decide.Hook
 }
 
 // New returns a Server for cfg.
@@ -385,6 +410,19 @@ func newServer(cfg Config) (*Server, error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.webhookGate.most, s.senderGate.most = handoffWorkers, handoffWorkers
+	s.readGate.most, s.nowGate.most, s.decisionGate.most, s.commitGate.most = stuckMost, stuckMost, stuckMost, stuckMost
+	switch {
+	case cfg.DecisionTimeout > MaxDecisionTimeout:
+		return nil, fmt.Errorf("server: Config.DecisionTimeout %v is more than MaxDecisionTimeout (%v)", cfg.DecisionTimeout, MaxDecisionTimeout)
+	case cfg.DecisionTimeout <= 0:
+		s.decisionTimeout = DefaultDecisionTimeout
+	default:
+		s.decisionTimeout = cfg.DecisionTimeout
+	}
+	s.validatorHook = decide.NewHook("Config.Validator", decisionsMost, decisionsPerSource)
+	s.limiterHook = decide.NewHook("Config.Limiter", decisionsMost, decisionsPerSource)
+	s.authorizerHook = decide.NewHook("Config.Authorizer", decisionsMost, decisionsPerSource)
+	s.verifyHook = decide.NewHook("WebhookSender.Verify", decisionsMost, decisionsPerSource)
 	s.observations = lane.New(observationQueue, s.logger)
 	if cfg.Outbox != nil {
 		sender, ok := cfg.Webhooks.(ConfirmingSender)
@@ -580,6 +618,11 @@ func (s *Server) authorized(scope string, h handler) http.Handler {
 			s.problem(w, r, http.StatusServiceUnavailable, "")
 			return
 		}
+		if errors.Is(err, ErrDecisionTimedOut) {
+			classify(r, OutcomeDecisionTimedOut, err)
+			s.problem(w, r, http.StatusServiceUnavailable, "")
+			return
+		}
 		if err != nil {
 			classify(r, OutcomeValidatorFailed, err)
 			s.fail(w, r, err)
@@ -598,22 +641,36 @@ func (s *Server) authorized(scope string, h handler) http.Handler {
 	})
 }
 
-// validate asks the Validator about token. A Validator that panics has
-// failed; one that calls runtime.Goexit ends the request's goroutine, and
-// is reported as failed. One that accepts the token after the request's
-// context ended has refused, with ErrDecisionEnded: the client is gone, and
-// nothing is done on its behalf.
-func (s *Server) validate(r *http.Request, token string) (id auth.Identity, err error) {
-	// Until it has returned, the Validator has failed.
-	classify(r, OutcomeValidatorFailed, errNotReturned)
-	if fail := guard.Try("Config.Validator", func() { id, err = s.validator.Validate(r.Context(), token) }); fail != nil {
-		return auth.Identity{}, fail
+// validate asks the Validator about token, on a goroutine of its own and
+// within Config.DecisionTimeout (see decide.Call). A Validator that panics
+// or calls runtime.Goexit has failed. One that does not return in time, or
+// is not called for want of a place, has refused with ErrDecisionTimedOut.
+// One that accepts the token after the request's context ended, or that
+// has not returned by then, has refused with ErrDecisionEnded: the client
+// is gone, and nothing is done on its behalf.
+func (s *Server) validate(r *http.Request, token string) (auth.Identity, error) {
+	type answer struct {
+		id  auth.Identity
+		err error
 	}
-	classify(r, OutcomeAnswered, nil)
-	if err == nil && r.Context().Err() != nil {
+	a, fail, out := decide.Call(r.Context(), s.validatorHook, s.decisionTimeout, decide.Source(r.RemoteAddr), func(ctx context.Context) answer {
+		id, err := s.validator.Validate(ctx, token)
+		return answer{id, err}
+	})
+	switch out {
+	case decide.Returned:
+	case decide.Failed:
+		return auth.Identity{}, fail
+	case decide.TimedOut, decide.NotCalled:
+		return auth.Identity{}, ErrDecisionTimedOut
+	case decide.Ended:
 		return auth.Identity{}, ErrDecisionEnded
 	}
-	return id, err
+	classify(r, OutcomeAnswered, nil)
+	if a.err == nil && r.Context().Err() != nil {
+		return auth.Identity{}, ErrDecisionEnded
+	}
+	return a.id, a.err
 }
 
 // errNoClientID is the error of a Validator that accepted a token and

@@ -275,7 +275,8 @@ func TestOutboxAbandonsASlowClock(t *testing.T) {
 	mem := storage.NewMemory()
 	sender := &recordingHooks{}
 	stuck := make(chan struct{})
-	t.Cleanup(sync.OnceFunc(func() { close(stuck) }))
+	release := sync.OnceFunc(func() { close(stuck) })
+	t.Cleanup(release)
 	var armed atomic.Bool
 	vtn := newBoundedVTN(t, server.Config{Store: mem, Outbox: mem, Webhooks: sender, RedeliverEvery: 10 * time.Millisecond,
 		Now: func() time.Time {
@@ -287,6 +288,16 @@ func TestOutboxAbandonsASlowClock(t *testing.T) {
 	subscribeWebhook(t, vtn, "bl", "PROGRAM", "CREATE", "https://example.com/hook")
 	armed.Store(true)
 	created(t, vtn, "/programs", `{"programName":"p"}`)
+	// While the call given up on runs, Config.Now is not called again: the
+	// delivery waits, recorded.
+	eventually(t, "a call of Config.Now refused", func() bool { return statsOf(vtn).CallsRefused > 0 })
+	if n := len(sender.sent()); n != 0 {
+		t.Errorf("%d sent while the clock had not returned", n)
+	}
+	if n := statsOf(vtn).AbandonedCallsRunning; n != 1 {
+		t.Errorf("AbandonedCallsRunning = %d, want 1", n)
+	}
+	release()
 	eventually(t, "the notification delivered after all", func() bool { return len(sender.sent()) == 1 && pending(t, mem) == 0 })
 	if n := statsOf(vtn).AbandonedCalls; n != 1 {
 		t.Errorf("AbandonedCalls = %d, want 1", n)

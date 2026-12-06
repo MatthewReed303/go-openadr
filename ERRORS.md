@@ -65,6 +65,8 @@ All in package `openadr`, unless a package is named.
 | `ErrClosed` | the use of something after it was closed: `Next` on a closed notification stream, `Ready` on a closed subscriber, a write to a closed `storage.File`; and what the webhook sender reports for a notification it gave up on because it was closed |
 | `auth.ErrInvalidToken` | what a `Validator` returns for a token that is unknown, malformed or expired |
 | `server.ErrDecisionEnded`, `webhook.ErrDecisionEnded` | the refusal of an operation or notification whose decision allowed it too late (after `Shutdown` or `Close`, after the request ended, or for a notification after `server.Config.NotificationTimeout`); both match `ErrUnavailable` |
+| `server.ErrDecisionTimedOut`, `webhook.ErrDecisionTimedOut` | the refusal of a request or notification whose decision hook (`server.Config.Validator`, `Limiter`, `Authorizer`, the `Verify` of `Config.Webhooks`; `webhook.Handler.Authorize`) did not return within its `DecisionTimeout`, or was not called because as many of its calls ran as the VTN or `Handler` lets run, in all or for the same source; both match `ErrUnavailable` (503) |
+| `client.ErrTokenFetchRunning` | a call of a VEN or BL client that needs a new token while a token request that was given up on (after 30 seconds) has not returned: no request is made |
 | `storage.ErrCorrupt` | `storage.OpenFile` on a journal it cannot replay |
 | `storage.ErrReadOnly` | every write to a `storage.File` after one the journal could not take |
 | `timeline.ErrTooLarge` | a table of more than about a million rows |
@@ -218,10 +220,13 @@ a logger, and connects again. `NewSubscriber` fails only without `Dial` or
 
 A `webhook.Handler` with `Authorize` answers a notification it refuses with
 403, or 503 for an error that matches `openadr.ErrUnavailable`, and does not
-call `Notify`. An `Authorize` that panics is answered 500; one that allows
-after the request's context ended is answered 503, and
-`NotificationReport.Err` is `webhook.ErrDecisionEnded`, which matches
-`openadr.ErrUnavailable`.
+call `Notify`. An `Authorize` that panics or calls `runtime.Goexit` is
+answered 500; one that allows after the request's context ended, or has not
+returned by then, is answered 503, and `NotificationReport.Err` is
+`webhook.ErrDecisionEnded`. One that has not returned within
+`Handler.DecisionTimeout`, or is not called because 256 of its calls run (32
+for the sender's address), is answered 503, and `NotificationReport.Err` is
+`webhook.ErrDecisionTimedOut`. Both match `openadr.ErrUnavailable`.
 
 ## Tables (`timeline`)
 
@@ -281,8 +286,9 @@ applied; the store goes on accepting changes.
 | `auth.ErrInvalidToken` | Unknown, malformed or expired token | 401 |
 | anything else | The validator failed | 500, logged |
 | nil, with an identity without a `ClientID` | The validator named no client | 500, logged |
-| a panic | The validator failed | 500, logged |
-| nil, after the request's context ended | The client went away while it was validated | 503, `server.ErrDecisionEnded`, nothing done |
+| a panic or `runtime.Goexit` | The validator failed | 500, logged |
+| nil, after the request's context ended, or no answer by then | The client went away while it was validated | 503, `server.ErrDecisionEnded`, nothing done |
+| no answer within `Config.DecisionTimeout`, or not called (see `ErrDecisionTimedOut`) | No decision was had | 503, `server.ErrDecisionTimedOut`, nothing done |
 
 `server.Config.Authorizer` refuses with an error that selects the answer, a
 problem object; the text of the error is not sent:
@@ -298,8 +304,9 @@ problem object; the text of the error is not sent:
 | `openadr.ErrServer` | 500 |
 | `openadr.ErrUnavailable` | 503 |
 | any other error | 403 |
-| a panic | 500, logged |
+| a panic, or `runtime.Goexit` on a decision about a request | 500, logged |
 | nil, after `Shutdown` or `Close`, or after the request's context ended | 503; `AuthorizationDecision.Err` is `server.ErrDecisionEnded`, which matches `openadr.ErrUnavailable` |
+| no answer about a request within `Config.DecisionTimeout`, or not called (see `ErrDecisionTimedOut`) | 503; `AuthorizationDecision.Err` is `server.ErrDecisionTimedOut`, which matches `openadr.ErrUnavailable` |
 
 A refused notification is not sent, and nothing is answered for it: it is
 reported to `Config.OnAuthorization`.

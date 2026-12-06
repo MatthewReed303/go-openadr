@@ -22,6 +22,8 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/otfabric/go-openadr/internal/appframe"
 )
 
 // msgFailed is the message of the entry that reports a call of the
@@ -51,14 +53,16 @@ func (f *Failure) Stack() string { return f.stack }
 
 // Try calls f, the application's code that callback names. It returns nil
 // when f returns, and the Failure when it does not, for the caller to give
-// to Logger.Report once it has released its locks.
+// to Logger.Report once it has released its locks. f is called through
+// appframe.Call: a Close or Shutdown that f calls can tell that it runs in
+// the application's code.
 func Try(callback string, f func()) (fail *Failure) {
 	defer func() {
 		if r := recover(); r != nil {
 			fail = &Failure{callback: callback, value: r, stack: string(debug.Stack())}
 		}
 	}()
-	f()
+	appframe.Call(f)
 	return nil
 }
 
@@ -76,7 +80,8 @@ func (g goexit) String() string { return string(g) }
 // and not the caller's. It returns nil when f returns, and the Failure
 // otherwise, with the Value Goexit for runtime.Goexit. It is for a caller
 // whose goroutine must go on whatever f does, and that hands f nothing
-// tied to its own goroutine.
+// tied to its own goroutine. f is called through appframe.Call, as Try
+// calls it.
 func Isolate(callback string, f func()) (fail *Failure) {
 	done := make(chan struct{})
 	go func() {
@@ -93,7 +98,7 @@ func Isolate(callback string, f func()) (fail *Failure) {
 			}
 			close(done)
 		}()
-		f()
+		appframe.Call(f)
 		returned = true
 	}()
 	<-done

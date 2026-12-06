@@ -126,7 +126,7 @@ func (p *prep) publish(op openadr.Operation, sub subject) {
 			ObjectType: sub.kind, Operation: op, Object: sub.object(shown), Targets: shown,
 		})
 		if err != nil {
-			s.logNotify(sub, err)
+			p.logNotify(sub, err)
 			return
 		}
 		if ven != nil && !p.allowed(ven.ClientID, false, sub, body,
@@ -194,7 +194,7 @@ func (p *prep) publishToVENs(sub subject, suffix string, send func(topic string,
 		return p.s.store.VENs().List(ctx, storage.VENFilter{})
 	})
 	if err != nil {
-		p.s.logNotify(sub, err)
+		p.logNotify(sub, err)
 		return
 	}
 	grants := map[string][]string{}
@@ -202,7 +202,7 @@ func (p *prep) publishToVENs(sub subject, suffix string, send func(topic string,
 		granted, ok := grants[v.ClientID]
 		if !ok {
 			if granted, err = p.granted(v.ClientID); err != nil {
-				p.s.logNotify(sub, err)
+				p.logNotify(sub, err)
 				continue
 			}
 			grants[v.ClientID] = granted

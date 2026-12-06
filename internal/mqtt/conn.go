@@ -89,6 +89,14 @@ var dial = func(ctx context.Context, address string) (net.Conn, error) {
 	return dialer.DialContext(ctx, "tcp", address)
 }
 
+// ReplaceDial replaces the TCP dial of Dial with f until restore is
+// called; for the tests of other packages.
+func ReplaceDial(f func(ctx context.Context, address string) (net.Conn, error)) (restore func()) {
+	saved := dial
+	dial = f
+	return func() { dial = saved }
+}
+
 // Dial connects to the broker at uri, an mqtt:// or mqtts:// URL (tcp://,
 // ssl:// and tls:// are accepted for the same). The default ports are 1883
 // and 8883. ctx bounds the connection and the handshake.

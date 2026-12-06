@@ -15,9 +15,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	openadr "github.com/otfabric/go-openadr"
+	"github.com/otfabric/go-openadr/internal/decide"
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/wire"
 	"github.com/otfabric/go-openadr/internal/wire/codecs"
@@ -39,6 +42,10 @@ import (
 // than once: delivery is at least once. Notifications tell that something
 // changed; a client that must not miss anything still polls from time to
 // time.
+//
+// A Handler keeps the admission and the counts of Authorize (see
+// DecisionStats) from its first request on: it must not be copied after
+// that.
 type Handler struct {
 	// BearerToken is the token given in the subscription
 	// (ObjectOperation.BearerToken). Requests without it are refused. When
@@ -66,20 +73,89 @@ type Handler struct {
 	// and an error to refuse: the VTN is answered 403, which tells it not
 	// to send the notification again, or 503 for an error that matches
 	// openadr.ErrUnavailable, after which it does. Its text is not sent.
-	// It runs on the goroutine net/http serves the request on, with the
-	// request's context, and holds that goroutine and its connection. One
-	// that panics refuses with 500, and is logged as Notify is; one that
-	// calls runtime.Goexit ends the goroutine, and net/http closes the
-	// connection without an answer (the VTN sends it again). One that
-	// returns nil after the request's context ended refuses with 503
-	// (ErrDecisionEnded). It decides one notification, and keeps nothing.
+	// It runs on a goroutine of its own while the request waits for it,
+	// with the request's context and a deadline of DecisionTimeout: one
+	// that has not returned by then, or that is not called because 256 of
+	// its calls run, or 32 for the sender's network address, refuses with
+	// 503 (ErrDecisionTimedOut; the VTN sends it again), and is counted
+	// (DecisionStats); its answer, when it comes, is discarded. A call keeps
+	// its place until it returns. One that panics or calls runtime.Goexit
+	// refuses with 500, and is logged as Notify is. One that returns nil
+	// after the request's context ended, or that has not returned by then,
+	// refuses with 503 (ErrDecisionEnded). It decides one notification,
+	// and keeps nothing.
 	Authorize func(ctx context.Context, req *NotificationRequest) error
+	// DecisionTimeout bounds each call of Authorize, whatever the
+	// request's context: DefaultDecisionTimeout when zero or less, and at
+	// most MaxDecisionTimeout.
+	DecisionTimeout time.Duration
 	// OnNotification receives what became of every request the Handler
 	// answered or did not; see NotificationReport. It runs on a goroutine
 	// of its own while the request's waits for it, after the answer was
 	// written, and must return at once. One that does not return normally
 	// is logged and changes nothing.
 	OnNotification func(NotificationReport)
+
+	// hook is the admission and the counts of Authorize, made when first
+	// needed.
+	hook atomic.Pointer[decide.Hook]
+}
+
+// DefaultDecisionTimeout is the bound of Handler.Authorize when
+// Handler.DecisionTimeout is zero.
+const DefaultDecisionTimeout = 10 * time.Second
+
+// MaxDecisionTimeout is the largest bound of Handler.Authorize: a larger
+// Handler.DecisionTimeout is taken as it.
+const MaxDecisionTimeout = time.Minute
+
+// The admission of Authorize: how many calls run at once, those abandoned
+// included, in all and for one source (the host of the sender's network
+// address).
+const (
+	decisionsMost      = 256
+	decisionsPerSource = 32
+)
+
+// ErrDecisionTimedOut is the refusal of a notification whose
+// Handler.Authorize did not return within Handler.DecisionTimeout, or was
+// not called because as many of its calls ran as the Handler lets run. It
+// matches openadr.ErrUnavailable: the Handler answers 503, and the VTN
+// sends the notification again. Notify is not called.
+var ErrDecisionTimedOut = fmt.Errorf("%w: webhook: Authorize did not return in time", openadr.ErrUnavailable)
+
+// DecisionStats counts the calls of Handler.Authorize.
+type DecisionStats struct {
+	// Running is the number of calls that have not returned, those the
+	// Handler stopped waiting for included; Abandoned those of them the
+	// Handler stopped waiting for.
+	Running, Abandoned int
+	// AbandonedTotal counts the calls the Handler stopped waiting for, at
+	// DecisionTimeout or when the request's context ended, whether or not
+	// they have returned since. It never decreases.
+	AbandonedTotal uint64
+	// Late counts the calls that returned after the Handler had stopped
+	// waiting for them: their decision was discarded.
+	Late uint64
+	// NotCalled counts the notifications refused without calling
+	// Authorize, because 256 of its calls ran, or 32 for the same source,
+	// or the request had ended.
+	NotCalled uint64
+}
+
+// DecisionStats returns the counts of the calls of Authorize.
+func (h *Handler) DecisionStats() DecisionStats {
+	st := h.decisions().Stats()
+	return DecisionStats{Running: st.Running, Abandoned: st.Abandoned, AbandonedTotal: st.AbandonedTotal, Late: st.Late, NotCalled: st.NotCalled}
+}
+
+// decisions returns the Hook of Authorize.
+func (h *Handler) decisions() *decide.Hook {
+	if k := h.hook.Load(); k != nil {
+		return k
+	}
+	h.hook.CompareAndSwap(nil, decide.NewHook("Authorize", decisionsMost, decisionsPerSource))
+	return h.hook.Load()
 }
 
 // NotificationRequest is what Handler.Authorize decides: a description of
@@ -117,10 +193,11 @@ const (
 	// wrong.
 	NotificationUnauthorized
 	// NotificationRefused: Authorize refused (403, or 503 for
-	// openadr.ErrUnavailable), or failed (500).
+	// openadr.ErrUnavailable), or failed: it panicked or called
+	// runtime.Goexit (500).
 	NotificationRefused
 	// NotificationDecisionEnded: Authorize allowed after the request's
-	// context ended: 503.
+	// context ended, or that context ended while it ran: 503.
 	NotificationDecisionEnded
 	// NotificationInvalid: 400 or 413, the body is not a notification or
 	// too long.
@@ -131,9 +208,12 @@ const (
 	// NotificationOther: any other request, refused: 400 for a GET
 	// without an echo, 405 for another method.
 	NotificationOther
-	// NotificationNotAnswered: Notify or Authorize ended the goroutine
+	// NotificationNotAnswered: Notify ended the goroutine
 	// (runtime.Goexit); net/http closes the connection. Status is 0.
 	NotificationNotAnswered
+	// NotificationDecisionTimedOut: Authorize did not return within
+	// DecisionTimeout, or was not called: 503 (ErrDecisionTimedOut).
+	NotificationDecisionTimedOut
 )
 
 func (o NotificationOutcome) String() string {
@@ -156,6 +236,8 @@ func (o NotificationOutcome) String() string {
 		return "other"
 	case NotificationNotAnswered:
 		return "not answered"
+	case NotificationDecisionTimedOut:
+		return "decision timed out"
 	}
 	return "NotificationOutcome(" + strconv.Itoa(int(o)) + ")"
 }
@@ -399,12 +481,30 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, codec *wire.
 	if cp, err := codec.UnmarshalNotification(body); err == nil {
 		req.Notification = cp
 	}
-	outcome(r, NotificationRefused, errDecisionNotReturned)
-	var err error
-	if fail := guard.Try("Authorize", func() { err = h.Authorize(r.Context(), req) }); fail != nil {
+	bound := DefaultDecisionTimeout
+	if h.DecisionTimeout > 0 {
+		bound = min(h.DecisionTimeout, MaxDecisionTimeout)
+	}
+	authorize := h.Authorize
+	err, fail, out := decide.Call(r.Context(), h.decisions(), bound, decide.Source(r.RemoteAddr), func(ctx context.Context) error {
+		return authorize(ctx, req)
+	})
+	switch out {
+	case decide.Returned:
+	case decide.Failed:
 		outcome(r, NotificationRefused, fail)
 		h.logger().Report(fail)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return false
+	case decide.TimedOut, decide.NotCalled:
+		outcome(r, NotificationDecisionTimedOut, ErrDecisionTimedOut)
+		h.refused(r, http.StatusServiceUnavailable, "Authorize did not return in time", nil)
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return false
+	case decide.Ended:
+		outcome(r, NotificationDecisionEnded, ErrDecisionEnded)
+		h.refused(r, http.StatusServiceUnavailable, "the request ended before Authorize returned", nil)
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return false
 	}
 	switch {
@@ -425,10 +525,6 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, codec *wire.
 	}
 	return true
 }
-
-// errDecisionNotReturned is the error of an Authorize that ended its
-// goroutine.
-var errDecisionNotReturned = errors.New("webhook: Authorize did not return (runtime.Goexit)")
 
 // notify calls Notify, and logs an error it returns. One that does not
 // return normally is an error too: it is reported through the Logger, as

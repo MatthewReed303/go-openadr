@@ -58,8 +58,9 @@ type Stats struct {
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
 	// Close ran out of time and have not returned: at most one Notify and
-	// one other.
-	AbandonedCallbacks uint64
+	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
 }
 ```
 
@@ -77,11 +78,8 @@ type Subscriber struct {
 	// deliveries calls Notify, one notification at a time; obs the other
 	// callbacks and the Logger's entries.
 
-	// callbacks are the goroutines of deliveries and obs while in a call:
-	// a Close there does not wait for them.
-
-	// runner is the goroutine of run, on which Dial runs: a Close called
-	// there does not wait for it.
+	// dialing is set while run calls Dial: a Shutdown called from the
+	// application's code meanwhile does not wait for run.
 
 }
 ```
@@ -128,9 +126,9 @@ Sessions is the number of times the Subscriber has connected. It grows by one wi
 func (s *Subscriber) Shutdown(ctx context.Context) error
 ```
 
-Shutdown disconnects and stops the Subscriber, ends the context of Notify, and waits until it has stopped and a Notify in progress has returned, or until ctx ends. Notifications that were received and not yet handed to Notify are not: they are counted (Discarded of Stats). It then waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded. When ctx ends first, a Notify or other callback in progress is abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err(); what the Subscriber itself does to stop is its own code, which ends promptly. No Notify begins after Shutdown has returned.
+Shutdown disconnects and stops the Subscriber, ends the context of Notify, and waits until it has stopped and a Notify in progress has returned, or until ctx ends or 30 seconds have passed: past that bound it does what it does when ctx ends, and returns an error that matches context.DeadlineExceeded. Notifications that were received and not yet handed to Notify are not: they are counted (Discarded of Stats). It then waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded. When ctx ends first, a Notify or other callback in progress is abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err(); what the Subscriber itself does to stop is its own code, which ends promptly. No Notify begins after Shutdown has returned.
 
-Shutdown and Close may be called more than once, from several goroutines at the same time, and from Notify, Dial, the Metrics callbacks and the Logger's handler. From one of those they do not wait for the callbacks of the Subscriber, the one they are called from included: from Dial they return at once, and from the others when the Subscriber has stopped receiving; the callbacks still handed over run once the one in progress has returned.
+Shutdown and Close may be called more than once, from several goroutines at the same time, and from Notify, Dial, the Metrics callbacks and the Logger's handler. From one of those they do not wait for the callbacks of the Subscriber, the one they are called from included: from Dial they return at once, and from the others when the Subscriber has stopped receiving; the callbacks still handed over run once the one in progress has returned. They tell that they run in such a callback by the frame through which the module calls the application's code, while Dial or a callback of the Subscriber runs: one called at that time from a callback of another component of the module is taken for one of those.
 
 #### func (Subscriber) Stats
 

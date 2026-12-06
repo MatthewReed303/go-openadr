@@ -528,14 +528,18 @@ func (c *switchedPrograms) Update(ctx context.Context, p openadr.Program) error 
 	return c.Collection.Update(ctx, p)
 }
 
-// C1, C7: the preparation of the notifications of a write is bounded by
-// Config.NotificationTimeout: a notification the Authorizer does not
-// decide about in time is not sent, and counted; the write is answered,
-// and the next write of the object is notified.
+// C1, C6, C7: the preparation of the notifications of a write is bounded
+// by Config.NotificationTimeout: a notification the Authorizer does not
+// decide about in time is not sent, and counted; the write is answered.
+// While that decision runs, the Authorizer is not asked about another
+// notification of the same subscriber: those are refused (undecided), and
+// the decision given up on is not replaced. Once it has returned, the next
+// write of the object is notified.
 func TestNotificationDecisionsAreBounded(t *testing.T) {
 	sender := &recordingHooks{}
 	stuck := make(chan struct{})
-	t.Cleanup(sync.OnceFunc(func() { close(stuck) }))
+	release := sync.OnceFunc(func() { close(stuck) })
+	t.Cleanup(release)
 	vtn := newBoundedVTN(t, bounded(server.Config{Store: storage.NewMemory(), Webhooks: sender,
 		Authorizer: func(_ context.Context, ar *server.AuthorizationRequest) error {
 			if ar.Notification != nil && strings.Contains(fmt.Sprintf("%+v", ar.Object), "held") {
@@ -548,15 +552,23 @@ func TestNotificationDecisionsAreBounded(t *testing.T) {
 	if r := answer(t, "an update whose notification is not decided", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"held"}`)); r.Code != 200 {
 		t.Fatalf("update: %d %s", r.Code, r.Body)
 	}
-	if st := statsOf(vtn); st.NotificationsUndecided != 1 || st.AbandonedCalls != 1 {
-		t.Errorf("NotificationsUndecided = %d, AbandonedCalls = %d, want 1, 1", st.NotificationsUndecided, st.AbandonedCalls)
+	if st := statsOf(vtn); st.NotificationsUndecided != 1 || st.AbandonedCalls != 1 || st.AbandonedCallsRunning != 1 {
+		t.Errorf("NotificationsUndecided = %d, AbandonedCalls = %d, AbandonedCallsRunning = %d, want 1, 1, 1", st.NotificationsUndecided, st.AbandonedCalls, st.AbandonedCallsRunning)
 	}
-	if r := answer(t, "the next update", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"free"}`)); r.Code != 200 {
+	if r := answer(t, "the next update", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"refused"}`)); r.Code != 200 {
 		t.Fatalf("next update: %d %s", r.Code, r.Body)
 	}
-	eventually(t, "the notification of the next update", func() bool { return len(sender.sent()) == 1 })
+	if st := statsOf(vtn); st.NotificationsUndecided != 2 || st.CallsRefused != 1 || st.AbandonedCalls != 1 {
+		t.Errorf("while the decision runs: %+v", st)
+	}
+	release()
+	eventually(t, "the decision given up on returned", func() bool { return statsOf(vtn).AbandonedCallsRunning == 0 })
+	if r := answer(t, "a later update", 10*time.Second, put(vtn, "/programs/"+id, `{"programName":"free"}`)); r.Code != 200 {
+		t.Fatalf("later update: %d %s", r.Code, r.Body)
+	}
+	eventually(t, "the notification of the later update", func() bool { return len(sender.sent()) == 1 })
 	if got := sender.sent(); !strings.Contains(got[0], `"free"`) {
-		t.Errorf("notified %q, want the next update only", got)
+		t.Errorf("notified %q, want the later update only", got)
 	}
 }
 

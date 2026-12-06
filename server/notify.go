@@ -13,6 +13,7 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/auth"
+	"github.com/otfabric/go-openadr/internal/decide"
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/server/storage"
 )
@@ -62,9 +63,20 @@ func (s *Server) notify(ctx context.Context, tk *ticket, op openadr.Operation, s
 // describe reads the store, it is called within the bound of the
 // preparation.
 func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation, kind openadr.ObjectType, describe func(context.Context) subject, reads bool) {
-	var work []handoff
+	var (
+		work []handoff
+		p    *prep
+	)
 	// Handed in whatever happens: the writes after this one wait for it.
-	defer func() { s.handIn(tk, work) }()
+	// What the preparation has to log is logged after that: no code of the
+	// application but the calls bounded by the preparation runs while the
+	// ticket is held.
+	defer func() {
+		s.handIn(tk, work)
+		if p != nil {
+			p.flushLogs()
+		}
+	}()
 	if !s.notifies() {
 		return
 	}
@@ -74,7 +86,7 @@ func (s *Server) notifyOf(ctx context.Context, tk *ticket, op openadr.Operation,
 	if reads {
 		var err error
 		if sub, err = read(p, "Store", func(ctx context.Context) (subject, error) { return describe(ctx), nil }); err != nil {
-			s.logNotify(subject{kind: kind}, err)
+			p.logNotify(subject{kind: kind}, err)
 			return
 		}
 	} else {
@@ -102,6 +114,49 @@ type prep struct {
 	s    *Server
 	ctx  context.Context
 	work []handoff
+
+	// logs are the entries of the Logger the preparation makes, made by
+	// flushLogs once the write's ticket is handed in; flushed says they
+	// were. A call given up on that fails later logs at once, on its own
+	// goroutine.
+	logMu   sync.Mutex
+	logs    []func()
+	flushed bool
+}
+
+// later makes f, an entry of the Logger, after the ticket is handed in, or
+// at once when that has happened.
+func (p *prep) later(f func()) {
+	p.logMu.Lock()
+	if !p.flushed {
+		p.logs = append(p.logs, f)
+		p.logMu.Unlock()
+		return
+	}
+	p.logMu.Unlock()
+	f()
+}
+
+// logNotify logs, later, that a notification of sub failed with err.
+func (p *prep) logNotify(sub subject, err error) {
+	p.later(func() { p.s.logNotify(sub, err) })
+}
+
+// report logs, later, a call of the application's code that did not
+// return normally.
+func (p *prep) report(fail *guard.Failure) {
+	p.later(func() { p.s.logger.Report(fail) })
+}
+
+// flushLogs makes the entries the preparation has collected.
+func (p *prep) flushLogs() {
+	p.logMu.Lock()
+	logs := p.logs
+	p.logs, p.flushed = nil, true
+	p.logMu.Unlock()
+	for _, f := range logs {
+		f()
+	}
 }
 
 // newPrep starts a preparation for an operation whose request has ctx: it
@@ -124,13 +179,15 @@ func read[T any](p *prep, callback string, f func(ctx context.Context) (T, error
 		v   T
 		err error
 	}
-	r, fail, ok := guard.Within(p.ctx, callback, func() result {
+	r, fail, ok, refused := within(p.s, p.s.gateOf(callback), "", p.ctx, callback, func() result {
 		v, err := f(p.ctx)
 		return result{v, err}
 	})
 	switch {
+	case refused:
+		return r.v, errPrepNotCalled
 	case fail != nil:
-		p.s.logger.Report(fail)
+		p.report(fail)
 		return r.v, fail
 	case !ok:
 		p.s.stats.abandoned.Add(1)
@@ -147,12 +204,15 @@ func (p *prep) allowed(clientID string, readsAll bool, sub subject, body []byte,
 		return true
 	}
 	// decide reports a decision that comes after p.ctx ended as ended.
-	ok, fail, returned := guard.Within(p.ctx, "Config.Authorizer", func() bool {
-		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd)
+	ok, fail, returned, refused := within(s, &s.decisionGate, clientID, p.ctx, "Config.Authorizer", func() bool {
+		return s.notificationAllowed(p.ctx, clientID, readsAll, sub, body, nd, p.report)
 	})
 	switch {
+	case refused:
+		s.stats.undecided.Add(1)
+		return false
 	case fail != nil:
-		s.logger.Report(fail)
+		p.report(fail)
 		return false
 	case !returned:
 		s.stats.abandoned.Add(1)
@@ -170,7 +230,7 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 		return s.store.Subscriptions().List(ctx, storage.SubscriptionFilter{})
 	})
 	if err != nil {
-		s.logNotify(sub, err)
+		p.logNotify(sub, err)
 		return
 	}
 	// Granted targets, per VEN client that subscribes.
@@ -196,7 +256,7 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 				granted, ok := grants[rec.ClientID]
 				if !ok {
 					if granted, err = p.granted(rec.ClientID); err != nil {
-						s.logNotify(sub, err)
+						p.logNotify(sub, err)
 						continue
 					}
 					grants[rec.ClientID] = granted
@@ -215,7 +275,7 @@ func (p *prep) subscribers(op openadr.Operation, sub subject) {
 			ObjectType: sub.kind, Operation: op, Object: sub.object(shown), Targets: shown,
 		})
 		if err != nil {
-			s.logNotify(sub, err)
+			p.logNotify(sub, err)
 			continue
 		}
 		// One request per callback, and one message to the WebSocket, even
@@ -328,7 +388,7 @@ func (s *Server) findSubscription(r *http.Request, id auth.Identity) (storage.Su
 // most Limits.CallbackURLs distinct URLs; they are verified a few at a
 // time, and the first that fails, in the order of objectOperations, is the
 // one reported.
-func (s *Server) verifyCallbacks(ctx context.Context, sub openadr.Subscription, old *openadr.Subscription) error {
+func (s *Server) verifyCallbacks(ctx context.Context, source string, sub openadr.Subscription, old *openadr.Subscription) error {
 	verified := map[string]bool{}
 	if old != nil {
 		for _, oo := range old.ObjectOperations {
@@ -367,10 +427,13 @@ func (s *Server) verifyCallbacks(ctx context.Context, sub openadr.Subscription, 
 	for i, c := range checks {
 		urls[i] = c.url
 	}
-	for i, err := range verifyAll(ctx, s.webhooks, s.logger, urls) {
+	for i, err := range s.verifyAll(ctx, source, urls) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, ErrDecisionTimedOut) {
+				return ErrDecisionTimedOut
 			}
 			return &openadr.ValidationError{Field: checks[i].field + ".callbackUrl", Reason: err.Error()}
 		}
@@ -380,17 +443,30 @@ func (s *Server) verifyCallbacks(ctx context.Context, sub openadr.Subscription, 
 	return ctx.Err()
 }
 
-// verifyAll verifies the URLs, verifyAtOnce at a time, and returns the
-// error of each.
-func verifyAll(ctx context.Context, hooks WebhookSender, log guard.Logger, urls []string) []error {
+// verifyAll verifies the URLs, verifyAtOnce at a time, all within
+// Config.DecisionTimeout, and returns the error of each: ErrDecisionTimedOut
+// for one whose Verify did not return in time, or was not called (see
+// decide.Call). source is the client's, for the admission of Verify.
+func (s *Server) verifyAll(ctx context.Context, source string, urls []string) []error {
+	bctx, cancel := context.WithTimeout(ctx, s.decisionTimeout)
+	defer cancel()
 	errs := make([]error, len(urls))
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, verifyAtOnce)
 	for i := range urls {
 		wg.Add(1)
-		go verifyOne(ctx, hooks, log, urls, errs, i, slots, &wg)
+		go s.verifyOne(bctx, source, urls, errs, i, slots, &wg)
 	}
+	// Each verifyOne returns by the end of bctx: a Verify that runs on is
+	// abandoned, and keeps its place in the admission until it returns.
 	wg.Wait()
+	if ctx.Err() == nil {
+		for i, err := range errs {
+			if errors.Is(err, context.DeadlineExceeded) {
+				errs[i] = ErrDecisionTimedOut
+			}
+		}
+	}
 	return errs
 }
 
@@ -398,14 +474,12 @@ func verifyAll(ctx context.Context, hooks WebhookSender, log guard.Logger, urls 
 // as the client that named the URL is told it.
 var errNotVerified = errors.New("could not be verified")
 
-// verifyOne verifies urls[i] into errs[i] when it has a slot. It runs on a
-// goroutine of its own: a Verify that does not return normally is logged,
-// and the URL counts as not verified.
-func verifyOne(ctx context.Context, hooks WebhookSender, log guard.Logger, urls []string, errs []error, i int, slots chan struct{}, wg *sync.WaitGroup) {
+// verifyOne verifies urls[i] into errs[i] when it has a slot, by a call of
+// Verify on a goroutine of its own (decide.Call) that it waits for until
+// ctx ends. A Verify that does not return normally is logged, and the URL
+// counts as not verified.
+func (s *Server) verifyOne(ctx context.Context, source string, urls []string, errs []error, i int, slots chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
-	// Until Verify has returned, the URL is not verified: one that ends
-	// this goroutine (runtime.Goexit) leaves it so, and its slot free.
-	errs[i] = errNotVerified
 	select {
 	case slots <- struct{}{}:
 	case <-ctx.Done():
@@ -413,13 +487,20 @@ func verifyOne(ctx context.Context, hooks WebhookSender, log guard.Logger, urls 
 		return
 	}
 	defer func() { <-slots }()
-	var err error
-	fail := guard.Try("WebhookSender.Verify", func() { err = hooks.Verify(ctx, urls[i]) })
-	if fail != nil {
-		log.Report(fail)
-		return
+	err, fail, out := decide.Call(ctx, s.verifyHook, s.decisionTimeout, source, func(ctx context.Context) error {
+		return s.webhooks.Verify(ctx, urls[i])
+	})
+	switch out {
+	case decide.Failed:
+		s.logger.Report(fail)
+		errs[i] = errNotVerified
+	case decide.TimedOut, decide.NotCalled:
+		errs[i] = ErrDecisionTimedOut
+	case decide.Ended:
+		errs[i] = ctx.Err()
+	default:
+		errs[i] = err
 	}
-	errs[i] = err
 }
 
 // verifyAtOnce is how many callback URLs of one subscription are verified
@@ -455,7 +536,7 @@ func (s *Server) createSubscription(w http.ResponseWriter, r *http.Request, id a
 	if !s.authorize(w, r, id, openadr.ObjectSubscription, "", s.subscriptionCopy(sub)) {
 		return
 	}
-	if err = s.verifyCallbacks(r.Context(), sub, nil); err != nil {
+	if err = s.verifyCallbacks(r.Context(), decide.Source(r.RemoteAddr), sub, nil); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -487,7 +568,7 @@ func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request, id a
 	if !s.authorize(w, r, id, openadr.ObjectSubscription, old.ID, s.subscriptionCopy(sub)) {
 		return
 	}
-	if err = s.verifyCallbacks(r.Context(), sub, &old.Subscription); err != nil {
+	if err = s.verifyCallbacks(r.Context(), decide.Source(r.RemoteAddr), sub, &old.Subscription); err != nil {
 		s.fail(w, r, err)
 		return
 	}

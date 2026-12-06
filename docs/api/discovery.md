@@ -144,8 +144,10 @@ type AdvertiserStats struct {
 	// LogEntriesDiscarded those still waiting when Close ran out of time.
 	LogEntriesDropped, LogEntriesDiscarded uint64
 	// AbandonedLogCalls is 1 while a call of the Logger's handler that was
-	// running when Close ran out of time has not returned.
-	AbandonedLogCalls uint64
+	// running when Close ran out of time has not returned, and
+	// AbandonedLogCallsTotal counts every such call, whether or not it has
+	// returned since.
+	AbandonedLogCalls, AbandonedLogCallsTotal uint64
 }
 ```
 

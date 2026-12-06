@@ -26,7 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/otfabric/go-openadr/internal/goid"
+	"github.com/otfabric/go-openadr/internal/appframe"
 	"github.com/otfabric/go-openadr/internal/guard"
 )
 
@@ -36,9 +36,13 @@ type Stats struct {
 	Dropped uint64
 	// Discarded counts calls given up on when Close ran out of time.
 	Discarded uint64
-	// Abandoned is 1 while a call was running when Close ran out of time
-	// and has not returned, 0 otherwise.
+	// Abandoned is 1 while a call was running when Close ran out of time,
+	// or when Close was called from a call of the lane, and the lane's
+	// goroutine has not ended, 0 otherwise.
 	Abandoned uint64
+	// AbandonedTotal counts the times Abandoned became 1. It never
+	// decreases.
+	AbandonedTotal uint64
 }
 
 type call struct {
@@ -66,13 +70,10 @@ type Lane struct {
 	waiters  []waiter
 	idle     chan struct{} // closed when not running; nil while idle
 
-	// own is the goroutine of the lane: a Close or Flush from a call does
-	// not wait for itself.
-	own goid.Set
-
-	dropped   atomic.Uint64
-	discarded atomic.Uint64
-	abandoned atomic.Bool
+	dropped        atomic.Uint64
+	discarded      atomic.Uint64
+	abandoned      atomic.Bool
+	abandonedTotal atomic.Uint64
 }
 
 type waiter struct {
@@ -143,13 +144,11 @@ func (l *Lane) push(c call) {
 
 // run makes the calls until none is left.
 func (l *Lane) run() {
-	leave := l.own.Enter()
 	for {
 		l.mu.Lock()
 		if l.head == len(l.queue) {
 			l.stop()
 			l.mu.Unlock()
-			leave()
 			return
 		}
 		c := l.queue[l.head]
@@ -163,7 +162,7 @@ func (l *Lane) run() {
 
 		// A call that ends the goroutine ends run here: invoke has started
 		// another, which owns the lane from then.
-		l.invoke(c, leave)
+		l.invoke(c)
 		l.mu.Lock()
 		l.inCall = false
 		l.done()
@@ -173,15 +172,14 @@ func (l *Lane) run() {
 
 // invoke makes one call. A call that panics is reported. One that ends
 // the goroutine with runtime.Goexit makes invoke start a new goroutine for
-// the lane (leave is the end of this one's), and report it; the goroutine
-// that called invoke ends with the call.
-func (l *Lane) invoke(c call, leave func()) {
+// the lane, and report it; the goroutine that called invoke ends with the
+// call.
+func (l *Lane) invoke(c call) {
 	returned := false
 	defer func() {
 		if returned {
 			return
 		}
-		leave()
 		l.mu.Lock()
 		l.inCall = false
 		l.done()
@@ -248,9 +246,9 @@ func (l *Lane) wake() {
 // Flush waits until the calls posted before it have been made, or
 // discarded, or until ctx ends: then it returns ctx.Err(). It is a barrier,
 // not a promise that the calls succeeded. From a call of the lane it
-// returns at once.
+// returns at once (see Own).
 func (l *Lane) Flush(ctx context.Context) error {
-	if l.own.Has() {
+	if l.Own() {
 		return nil
 	}
 	l.mu.Lock()
@@ -274,13 +272,21 @@ func (l *Lane) Flush(ctx context.Context) error {
 // and counted (required ones still run, after Close returned),
 // a call that is running is abandoned (counted until it returns, after
 // which the goroutine ends), and Close returns ctx.Err(). It may be called
-// more than once. Called from a call of the lane it does not wait.
+// more than once. Called from a call of the lane (see Own) it does not
+// wait: the call it runs in is counted as abandoned until the lane's
+// goroutine ends, and the calls queued still run after it.
 func (l *Lane) Close(ctx context.Context) error {
+	inside := appframe.Inside()
 	l.mu.Lock()
 	l.closed = true
 	idle := l.idle
+	if idle != nil && inside && l.inCall {
+		l.abandonLocked()
+		l.mu.Unlock()
+		return nil
+	}
 	l.mu.Unlock()
-	if idle == nil || l.own.Has() {
+	if idle == nil {
 		return nil
 	}
 	select {
@@ -305,11 +311,19 @@ func (l *Lane) Close(ctx context.Context) error {
 	l.finished += uint64(n)
 	l.discarded.Add(uint64(n))
 	if l.running && l.inCall {
-		l.abandoned.Store(true)
+		l.abandonLocked()
 	}
 	l.wake()
 	l.mu.Unlock()
 	return ctx.Err()
+}
+
+// abandonLocked counts the call that runs as abandoned. Called with mu
+// held.
+func (l *Lane) abandonLocked() {
+	if l.abandoned.CompareAndSwap(false, true) {
+		l.abandonedTotal.Add(1)
+	}
 }
 
 // Running reports whether a goroutine of the lane is running, for a
@@ -330,13 +344,24 @@ func (l *Lane) Waiting() int {
 
 // Stats returns what the lane has not run.
 func (l *Lane) Stats() Stats {
-	s := Stats{Dropped: l.dropped.Load(), Discarded: l.discarded.Load()}
+	s := Stats{Dropped: l.dropped.Load(), Discarded: l.discarded.Load(), AbandonedTotal: l.abandonedTotal.Load()}
 	if l.abandoned.Load() {
 		s.Abandoned = 1
 	}
 	return s
 }
 
-// Own reports whether the caller runs on the lane's goroutine: in one of
-// its calls.
-func (l *Lane) Own() bool { return l.own.Has() }
+// Own reports whether the caller may run on the lane's goroutine, in one
+// of its calls: the lane is in a call, and the caller runs in the
+// application's code that the module called (appframe.Inside). It cannot
+// tell a call of this lane from one of another component that runs at the
+// same time: such a caller is taken for one of this lane's, and does not
+// wait for it. It never says false for a call of the lane.
+func (l *Lane) Own() bool {
+	if !appframe.Inside() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inCall
+}

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	openadr "github.com/otfabric/go-openadr"
@@ -98,9 +99,54 @@ type credentialSource struct {
 	expires time.Time
 	// fetching is the fetch on its way, nil when there is none: callers
 	// that need a token while it runs wait for it, each only as long as
-	// its own context lets it, instead of starting one of their own.
+	// its own context lets it, and at most tokenFetchTimeout, instead of
+	// starting one of their own.
 	fetching *tokenFetch
+	// stuck is set while a fetch that was given up on at
+	// tokenFetchTimeout has not returned: no other fetch is made
+	// meanwhile, and a caller that needs a token fails at once.
+	stuck bool
+
+	abandoned atomic.Uint64
 }
+
+// TokenStats counts the token requests of a client with Credentials
+// given up on because they had not returned 30 seconds after they began
+// (an HTTPClient whose transport does not end with the request's context).
+type TokenStats struct {
+	// AbandonedFetches is 1 while such a request has not returned, 0
+	// otherwise: no other token request is made until it has, and a call
+	// that needs a new token fails at once (ErrTokenFetchRunning).
+	// AbandonedFetchesTotal counts every request given up on.
+	AbandonedFetches, AbandonedFetchesTotal uint64
+}
+
+// ErrTokenFetchRunning is the error of a call that needs a new token while
+// a token request that was given up on has not returned (see TokenStats).
+var ErrTokenFetchRunning = errors.New("client: no token request made: an earlier one that did not return within 30 seconds still runs")
+
+// tokenStats returns the TokenStats of the core's token source.
+func (c *core) tokenStats() TokenStats {
+	src, ok := c.tokens.(*credentialSource)
+	if !ok {
+		return TokenStats{}
+	}
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	st := TokenStats{AbandonedFetchesTotal: src.abandoned.Load()}
+	if src.stuck {
+		st.AbandonedFetches = 1
+	}
+	return st
+}
+
+// TokenStats returns the counts of the token requests of the client's
+// Credentials; zero without Credentials.
+func (c *VEN) TokenStats() TokenStats { return c.core.tokenStats() }
+
+// TokenStats returns the counts of the token requests of the client's
+// Credentials; zero without Credentials.
+func (c *BL) TokenStats() TokenStats { return c.core.tokenStats() }
 
 // tokenFetch is one request for a token, shared by the callers that wait
 // for it. token and err are set before done is closed.
@@ -177,6 +223,10 @@ func (s *credentialSource) Token(ctx context.Context) (string, error) {
 		return token, nil
 	}
 	f := s.fetching
+	if f == nil && s.stuck {
+		s.mu.Unlock()
+		return "", ErrTokenFetchRunning
+	}
 	if f == nil {
 		f = &tokenFetch{done: make(chan struct{})}
 		s.fetching = f
@@ -192,22 +242,48 @@ func (s *credentialSource) Token(ctx context.Context) (string, error) {
 }
 
 // run makes the fetch f on a goroutine of its own and hands its outcome
-// to everyone waiting for it. A transport of the application that panics
-// or calls runtime.Goexit fails the fetch, and the next caller fetches
-// again.
+// to everyone waiting for it, within tokenFetchTimeout. A transport of the
+// application that panics or calls runtime.Goexit fails the fetch, and the
+// next caller fetches again. One that has not returned by then is given up
+// and counted: the fetch fails, what it returns later is discarded, and
+// no other fetch is made until it has returned.
 func (s *credentialSource) run(ctx context.Context, f *tokenFetch) {
 	ctx, cancel := context.WithTimeout(ctx, tokenFetchTimeout)
 	defer cancel()
 	s.mu.Lock()
 	tokenURL := s.tokenURL
 	s.mu.Unlock()
-	var token, discovered string
-	var expires time.Time
-	err := errors.New("client: the token request did not return normally")
-	if fail := guard.Isolate("Config.HTTPClient", func() {
-		token, expires, discovered, err = s.fetch(ctx, tokenURL)
-	}); fail != nil {
+	type answer struct {
+		token, discovered string
+		expires           time.Time
+		err               error
+	}
+	// 0: running, 1: returned, 2: abandoned.
+	var state atomic.Int32
+	a, fail, ok := guard.Within(ctx, "Config.HTTPClient", func() answer {
+		defer func() {
+			if !state.CompareAndSwap(0, 1) {
+				s.mu.Lock()
+				s.stuck = false
+				s.mu.Unlock()
+			}
+		}()
+		var a answer
+		a.token, a.expires, a.discovered, a.err = s.fetch(ctx, tokenURL)
+		return a
+	})
+	token, expires, discovered, err := a.token, a.expires, a.discovered, a.err
+	switch {
+	case fail != nil:
 		err = fmt.Errorf("client: the token request did not return normally: %v", fail.Value())
+	case !ok:
+		err = fmt.Errorf("client: the token request did not return within %v: %w", tokenFetchTimeout, context.DeadlineExceeded)
+		s.mu.Lock()
+		if state.CompareAndSwap(0, 2) {
+			s.stuck = true
+			s.abandoned.Add(1)
+		}
+		s.mu.Unlock()
 	}
 	s.mu.Lock()
 	if discovered != "" {

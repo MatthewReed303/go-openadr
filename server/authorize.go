@@ -13,6 +13,7 @@ import (
 
 	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/auth"
+	"github.com/otfabric/go-openadr/internal/decide"
 	"github.com/otfabric/go-openadr/internal/guard"
 	"github.com/otfabric/go-openadr/internal/wire"
 )
@@ -40,10 +41,14 @@ import (
 // openadr.ErrServer 500, openadr.ErrUnavailable 503, and any other error
 // 403. Its text is not sent to the client.
 //
-// It is asked once for each operation, on the goroutine net/http serves the
-// request on, with the request's context: no deadline but what the
-// http.Server sets, cancelled when the client goes away. While it runs the
-// request holds its goroutine and its connection, and no lock of the VTN.
+// It is asked once for each operation, on a goroutine of its own while the
+// request waits for it, with the request's context and a deadline of
+// Config.DecisionTimeout: one that has not returned by then, or that is
+// not asked because as many of its calls run as the VTN lets run (512, and
+// 64 for the client's network address), refuses with ErrDecisionTimedOut
+// (503), and is counted (Server.DecisionStats). Its answer, when it comes,
+// is discarded. While it runs the request holds its goroutine and its
+// connection, and no lock of the VTN.
 // It is also asked before each notification the VTN would send to a
 // subscription by webhook or WebSocket, and before each message to the
 // MQTT topics of one VEN (AuthorizationRequest.Notification), on the
@@ -58,12 +63,12 @@ import (
 // notifications are still asked about), and a subscription until it is
 // deleted.
 //
-// A decision that panics refuses with 500; one that calls runtime.Goexit
-// ends the request's goroutine, and net/http closes the connection without
-// an answer. A decision that returns nil after Close was called, or after
-// the context it was given ended, refuses with ErrDecisionEnded (503): the
-// VTN cannot take a decision back earlier, since it cannot stop the
-// function. One that calls Close itself and allows has refused the same
+// A decision about a request that panics or calls runtime.Goexit refuses
+// with 500; a decision about a notification that does refuses that
+// notification. A decision that returns nil after Close was called, or
+// after the context it was given ended, refuses with ErrDecisionEnded
+// (503): the VTN cannot take a decision back earlier, since it cannot stop
+// the function. One that calls Close itself and allows has refused the same
 // way. Each decision, whatever its outcome, is reported to
 // Config.OnAuthorization.
 type Authorizer func(ctx context.Context, req *AuthorizationRequest) error
@@ -151,8 +156,13 @@ const (
 	// DecisionFailed: it panicked or called runtime.Goexit.
 	DecisionFailed
 	// DecisionEnded: it returned nil after Close was called or the
-	// context of the decision ended; refused with ErrDecisionEnded.
+	// context of the decision ended, or that context ended while it ran;
+	// refused with ErrDecisionEnded.
 	DecisionEnded
+	// DecisionTimedOut: a decision about a request that did not return
+	// within Config.DecisionTimeout, or was not asked (see Authorizer);
+	// refused with ErrDecisionTimedOut.
+	DecisionTimedOut
 )
 
 func (o DecisionOutcome) String() string {
@@ -165,6 +175,8 @@ func (o DecisionOutcome) String() string {
 		return "failed"
 	case DecisionEnded:
 		return "ended"
+	case DecisionTimedOut:
+		return "timed out"
 	}
 	return "DecisionOutcome(" + fmt.Sprint(int(o)) + ")"
 }
@@ -187,8 +199,7 @@ type AuthorizationDecision struct {
 	ObjectID     string
 	Notification *NotificationDecision
 	// Outcome is the decision, and Status the HTTP status the VTN answers
-	// a refusal with: 0 when allowed, for a notification, and for a
-	// decision that called runtime.Goexit, which is not answered.
+	// a refusal with: 0 when allowed, and for a notification.
 	Outcome DecisionOutcome
 	Status  int
 	// Err is the error of a refusal: the Authorizer's, ErrDecisionEnded,
@@ -233,8 +244,13 @@ func refusalOf(err error) *refusal {
 
 // decide asks the Authorizer about ar, and reports the decision to
 // OnAuthorization. It returns nil when the operation may go on, and the
-// refusal otherwise. t is the request's record, nil for none.
-func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracked) (ref *refusal) {
+// refusal otherwise. t is the request's record, nil for none. report takes
+// the Failure of a decision that did not return normally, for the Logger;
+// nil reports it at once.
+func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracked, report func(*guard.Failure)) (ref *refusal) {
+	if report == nil {
+		report = s.logger.Report
+	}
 	d := AuthorizationDecision{ID: ar.ID, ClientID: ar.ClientID, Anonymous: ar.Anonymous, RemoteAddr: ar.RemoteAddr,
 		Operation: ar.Operation, ObjectType: ar.ObjectType, ObjectID: ar.ObjectID, Notification: ar.Notification}
 	if t != nil && ar.Notification == nil {
@@ -250,15 +266,35 @@ func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracke
 			s.reportDecision(d)
 		}
 	}()
-	var aerr error
-	fail := guard.Try("Config.Authorizer", func() { aerr = s.authorizer(ctx, ar) })
+	var (
+		aerr            error
+		fail            *guard.Failure
+		timedOut, ended bool
+	)
+	if ar.Notification == nil {
+		// A request: on a goroutine of its own, within DecisionTimeout.
+		var out decide.Outcome
+		aerr, fail, out = decide.Call(ctx, s.authorizerHook, s.decisionTimeout, decide.Source(ar.RemoteAddr), func(ctx context.Context) error {
+			return s.authorizer(ctx, ar)
+		})
+		timedOut = out == decide.TimedOut || out == decide.NotCalled
+		ended = out == decide.Ended
+	} else {
+		fail = guard.Try("Config.Authorizer", func() { aerr = s.authorizer(ctx, ar) })
+	}
 	returned = true
 	d.Duration = time.Since(start)
 	switch {
 	case fail != nil:
-		s.logger.Report(fail)
+		report(fail)
 		d.Outcome, d.Err = DecisionFailed, fail
 		ref = &refusal{status: http.StatusInternalServerError, err: fail}
+	case timedOut:
+		d.Outcome, d.Err = DecisionTimedOut, ErrDecisionTimedOut
+		ref = &refusal{status: http.StatusServiceUnavailable, err: ErrDecisionTimedOut}
+	case ended:
+		d.Outcome, d.Err = DecisionEnded, ErrDecisionEnded
+		ref = &refusal{status: http.StatusServiceUnavailable, err: ErrDecisionEnded}
 	case aerr != nil:
 		d.Outcome, d.Err = DecisionRefused, aerr
 		ref = refusalOf(aerr)
@@ -275,8 +311,12 @@ func (s *Server) decide(ctx context.Context, ar *AuthorizationRequest, t *tracke
 		t.outcome, t.err = OutcomeAnswered, nil
 		if ref != nil {
 			t.outcome, t.err = OutcomeRefused, ref.err
-			if d.Outcome == DecisionEnded {
+			switch d.Outcome {
+			case DecisionEnded:
 				t.outcome = OutcomeDecisionEnded
+			case DecisionTimedOut:
+				t.outcome = OutcomeDecisionTimedOut
+			case DecisionAllowed, DecisionRefused, DecisionFailed:
 			}
 		}
 	}
@@ -311,7 +351,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, id auth.Ident
 	if object != nil {
 		ar.Object = object()
 	}
-	ref := s.decide(r.Context(), ar, t)
+	ref := s.decide(r.Context(), ar, t, nil)
 	if ref == nil {
 		return true
 	}
@@ -325,7 +365,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, id auth.Ident
 // notificationAllowed asks the Authorizer, when there is one, whether the
 // client of a subscription or a ven is sent a notification. body is the
 // notification as it would be sent.
-func (s *Server) notificationAllowed(ctx context.Context, clientID string, readsAll bool, sub subject, body []byte, nd NotificationDecision) bool {
+func (s *Server) notificationAllowed(ctx context.Context, clientID string, readsAll bool, sub subject, body []byte, nd NotificationDecision, report func(*guard.Failure)) bool {
 	if s.authorizer == nil {
 		return true
 	}
@@ -336,7 +376,7 @@ func (s *Server) notificationAllowed(ctx context.Context, clientID string, reads
 	if n, err := s.codec.UnmarshalNotification(body); err == nil {
 		ar.Object = n.Object
 	}
-	return s.decide(ctx, ar, nil) == nil
+	return s.decide(ctx, ar, nil, report) == nil
 }
 
 // copyOf returns a copy of v that shares nothing with it, by way of its

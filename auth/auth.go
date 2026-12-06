@@ -92,14 +92,15 @@ func (id Identity) Allows(scope string) bool {
 // client ID and scopes it returns completely. An implementation must check
 // that the token is genuine (signature or lookup), unexpired, and meant for
 // this VTN (audience), and return the client ID and scopes the identity
-// provider granted. It is called on the goroutine of the request, with the
-// request's context, before anything else of the request is done. An error
-// refuses: ErrInvalidToken with 401, any other error with 500 (503 when it
-// is the context's). One that panics refuses with 500 and is logged; one
-// that calls runtime.Goexit ends the request's goroutine, and net/http
-// closes the connection without an answer. One that returns an identity
-// after the request's context ended refuses with 503: the client is gone,
-// and nothing is done on its behalf.
+// provider granted. It is called on a goroutine of its own while the
+// request waits for it, with the request's context and a deadline of the
+// VTN's DecisionTimeout (server.Config), before anything else of the
+// request is done. An error refuses: ErrInvalidToken with 401, any other
+// error with 500 (503 when it is the context's). One that panics or calls
+// runtime.Goexit refuses with 500 and is logged. One that has not returned
+// within DecisionTimeout refuses with 503 (server.ErrDecisionTimedOut).
+// One that returns an identity after the request's context ended refuses
+// with 503: the client is gone, and nothing is done on its behalf.
 type Validator interface {
 	Validate(ctx context.Context, token string) (Identity, error)
 }

@@ -365,7 +365,7 @@ func (s *Server) writeReserved(ctx context.Context, keys []string, key string, f
 		return err
 	}
 	tk := s.take(key)
-	abandoned, fail, err := s.commit(ctx, release, f, func(err error) {
+	abandoned, fail, err := s.commit(ctx, key, release, f, func(err error) {
 		if err != nil {
 			s.handIn(tk, nil)
 			return

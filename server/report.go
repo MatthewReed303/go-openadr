@@ -24,13 +24,13 @@ const (
 	// or one the Validator refused (auth.ErrInvalidToken).
 	OutcomeUnauthenticated
 	// OutcomeValidatorFailed: the Validator failed otherwise, returned an
-	// identity without a client ID, or did not return normally: 500, or
-	// no answer for one that called runtime.Goexit.
+	// identity without a client ID, or did not return normally (it
+	// panicked or called runtime.Goexit): 500.
 	OutcomeValidatorFailed
 	// OutcomeScope: 403, the token lacks the scope of the operation.
 	OutcomeScope
 	// OutcomeLimited: 429, the Limiter refused the request; 500 for a
-	// Limiter that panicked.
+	// Limiter that panicked or called runtime.Goexit.
 	OutcomeLimited
 	// OutcomeForbidden: 403 by the access rules of the VTN, such as a
 	// BL_VEN_REQUEST of a VEN.
@@ -42,8 +42,14 @@ const (
 	// OutcomeRefused: the Authorizer refused, or failed.
 	OutcomeRefused
 	// OutcomeDecisionEnded: 503, the Authorizer or the Validator allowed
-	// after the request's context ended, or the Authorizer after Close.
+	// after the request's context ended, or the Authorizer after Close; or
+	// the request's context ended while a decision hook ran.
 	OutcomeDecisionEnded
+	// OutcomeDecisionTimedOut: 503, a decision hook (the Validator, the
+	// Limiter, the Authorizer, the verification of a callback URL) did not
+	// return within Config.DecisionTimeout or was not called
+	// (ErrDecisionTimedOut).
+	OutcomeDecisionTimedOut
 )
 
 func (o RequestOutcome) String() string {
@@ -68,6 +74,8 @@ func (o RequestOutcome) String() string {
 		return "refused"
 	case OutcomeDecisionEnded:
 		return "decision ended"
+	case OutcomeDecisionTimedOut:
+		return "decision timed out"
 	}
 	return "RequestOutcome(" + fmt.Sprint(int(o)) + ")"
 }

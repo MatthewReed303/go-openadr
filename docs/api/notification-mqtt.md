@@ -25,7 +25,22 @@ type Broker struct {
 	Username string
 	Password string
 	// TLS configures a connection to an mqtts URL; the defaults of
-	// crypto/tls when nil.
+	// crypto/tls when nil. Its callbacks (VerifyPeerCertificate,
+	// GetClientCertificate and the like) run during the handshake, on a
+	// goroutine of the connection attempt's own, never on the goroutine
+	// that publishes or reads: an attempt that has not returned 30 seconds
+	// after it began, or when the Publisher or Subscriber stops, is given
+	// up and counted (AbandonedDials of Stats), and no other attempt is
+	// made until it has returned. After the handshake no code of it runs on
+	// the goroutine that reads the connection: Put of a ClientSessionCache,
+	// which a session ticket from the broker calls, runs on the goroutine of
+	// the Publisher's or Subscriber's own, one at a time and in order (16
+	// may wait; one that comes while 16 do is not made, and is counted in
+	// TLSSessionsDropped of Stats); Time is called during the handshake and
+	// once more at its end, in VerifyConnection, and the time a session
+	// ticket asks for after it follows from that reading; renegotiation is
+	// never accepted, whatever Renegotiation says; and Rand is
+	// crypto/rand, whatever Rand says.
 	TLS *tls.Config
 	// Backoff is the wait before a second attempt to connect, doubled for
 	// each one after, up to a minute; 1 second when zero. It is also the
@@ -102,6 +117,8 @@ type Publisher struct {
 
 	// counts are what Stats returns. A pointer, as running.
 
+	// dialer makes the connection attempts. A pointer, as running.
+
 }
 ```
 
@@ -125,9 +142,9 @@ NewPublisher returns a running Publisher. It does not wait for the broker: the c
 func (p *Publisher) Close(ctx context.Context) error
 ```
 
-Close stops accepting notifications and waits until those that are queued have reached the broker, or until ctx ends, whichever is first. When ctx ends first, what is queued and a PUBLISH waiting for its acknowledgement are given up and counted (Discarded of Stats), and the Publisher stops: what it waits for then is its own code, bounded by the time it takes to close a connection. Then Close waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded, and one in progress is abandoned (see Stats). Close returns ctx.Err() when ctx ended first, and nil otherwise. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
+Close stops accepting notifications and waits until those that are queued have reached the broker, or until ctx ends or 30 seconds have passed, whichever is first. When the wait ends first, what is queued and a PUBLISH waiting for its acknowledgement are given up and counted (Discarded of Stats), a connection attempt in progress is given up (AbandonedDials of Stats), and Close waits up to 5 more seconds for the Publisher's goroutine to close its connection and end. Then Close waits, within the same bound, for the Metrics callbacks and log entries handed over before; those still waiting when it has ended are discarded, and one in progress is abandoned (see Stats). Close returns ctx.Err(), or an error that matches context.DeadlineExceeded when its own bound ended the wait, and nil otherwise. It may be called more than once and from several goroutines at the same time; each call waits in the same way.
 
-Close may also be called from the Metrics callbacks and the Logger's handler. There it does not wait: it stops accepting notifications and returns nil at once, and the Publisher goes on until what is queued has reached the broker or ctx has ended, as it does for a Close on another goroutine.
+Close may also be called from the Metrics callbacks and the Logger's handler. There it does not wait: it stops accepting notifications and returns nil at once, and the Publisher goes on until what is queued has reached the broker or the wait has ended, as it does for a Close on another goroutine. Close tells that it runs in such a callback by the frame through which the module calls the application's code, while a callback of the Publisher runs: one called at that time from a callback of another component of the module does not wait either.
 
 #### func (Publisher) Publish
 
@@ -186,9 +203,18 @@ type PublisherStats struct {
 	// Close ended.
 	ObservationsDiscarded uint64
 	// AbandonedCallbacks is 1 while a Metrics callback or an entry of the
-	// Logger that was in progress when the context of Close ended has not
-	// returned, 0 otherwise.
-	AbandonedCallbacks uint64
+	// Logger that was in progress when Close stopped waiting has not
+	// returned, 0 otherwise; AbandonedCallbacksTotal counts every such
+	// callback, whether or not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
+	// AbandonedDials is 1 while a connection attempt that was given up has
+	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
+	// given up (see Broker.TLS).
+	AbandonedDials, AbandonedDialsTotal uint64
+	// TLSSessionsDropped counts the session tickets from the broker not
+	// handed to the ClientSessionCache of Broker.TLS, because 16 waited
+	// for its Put (see Broker.TLS).
+	TLSSessionsDropped uint64
 }
 ```
 
@@ -205,10 +231,9 @@ type Subscriber struct {
 
 	// deliveries calls Notify, one notification at a time.
 
-	// notifying is the goroutine of deliveries while it delivers: a Close
-	// there does not wait for it.
-
 	// obs runs the other callbacks and the Logger's entries.
+
+	// dialer makes the connection attempts.
 
 }
 ```
@@ -255,9 +280,9 @@ Sessions is the number of times the Subscriber has connected and subscribed. It 
 func (s *Subscriber) Shutdown(ctx context.Context) error
 ```
 
-Shutdown disconnects and stops the Subscriber, ends the context of Notify, and waits until it has stopped and a Notify in progress has returned, or until ctx ends. Notifications that were received and not yet handed to Notify are not: they are counted (Discarded of Stats). It then waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded. When ctx ends first, a Notify or other callback in progress is abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err(); what the Subscriber itself does to stop is its own code, which ends promptly. No Notify begins after Shutdown has returned.
+Shutdown disconnects and stops the Subscriber, ends the context of Notify, and waits until it has stopped and a Notify in progress has returned, or until ctx ends or 30 seconds have passed: past that bound it does what it does when ctx ends, and returns an error that matches context.DeadlineExceeded. Notifications that were received and not yet handed to Notify are not: they are counted (Discarded of Stats). It then waits, until ctx ends, for the Metrics callbacks and log entries handed over before; those still waiting when ctx has ended are discarded. When ctx ends first, a Notify or other callback in progress is abandoned (AbandonedCallbacks of Stats) and Shutdown returns ctx.Err(); what the Subscriber itself does to stop is its own code, which ends promptly; a connection attempt in progress is given up (AbandonedDials of Stats). No Notify begins after Shutdown has returned.
 
-Shutdown and Close may be called more than once, from several goroutines at the same time, and from Notify, the Metrics callbacks and the Logger's handler. From one of those they do not wait for the callbacks of the Subscriber, the one they are called from included: they return when the Subscriber has stopped receiving, and the callbacks still handed over run once the one in progress has returned.
+Shutdown and Close may be called more than once, from several goroutines at the same time, and from Notify, the Metrics callbacks and the Logger's handler. From one of those they do not wait for the callbacks of the Subscriber, the one they are called from included: they return when the Subscriber has stopped receiving, and the callbacks still handed over run once the one in progress has returned. They tell that they run in such a callback by the frame through which the module calls the application's code, while a callback of the Subscriber runs: one called at that time from a callback of another component of the module does not wait for the callbacks either.
 
 #### func (Subscriber) Stats
 
@@ -328,8 +353,17 @@ type SubscriberStats struct {
 	// AbandonedCallbacks counts the calls of the application (Notify, a
 	// Metrics callback, an entry of the Logger) that were in progress when
 	// Close ran out of time and have not returned: at most one Notify and
-	// one other.
-	AbandonedCallbacks uint64
+	// one other. AbandonedCallbacksTotal counts every such call, whether or
+	// not it has returned since.
+	AbandonedCallbacks, AbandonedCallbacksTotal uint64
+	// AbandonedDials is 1 while a connection attempt that was given up has
+	// not returned, 0 otherwise; AbandonedDialsTotal counts every attempt
+	// given up (see Broker.TLS).
+	AbandonedDials, AbandonedDialsTotal uint64
+	// TLSSessionsDropped counts the session tickets from the broker not
+	// handed to the ClientSessionCache of Broker.TLS, because 16 waited
+	// for its Put (see Broker.TLS).
+	TLSSessionsDropped uint64
 }
 ```
 
