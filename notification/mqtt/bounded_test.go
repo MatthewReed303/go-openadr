@@ -380,7 +380,7 @@ func TestDialReturnsAtItsBound(t *testing.T) {
 		fakeDial(t, false)
 		returnAtTheBound(t)
 		var d dialer
-		if _, err := d.dial(nil, boundBroker, imqtt.Options{}); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := d.dial(nil, boundBroker, imqtt.Options{}, nil); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("dial = %v, want the attempt's own error", err)
 		}
 		if d.abandoned.Load() != 0 || d.total.Load() != 0 {
@@ -403,7 +403,7 @@ func TestDialClosesTheConnectionOfAStoppedAttempt(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := d.dial(stop, broker.URL(), imqtt.Options{ClientID: "stopped"})
+		_, err := d.dial(stop, broker.URL(), imqtt.Options{ClientID: "stopped"}, nil)
 		done <- err
 	}()
 	c := <-conns
@@ -430,7 +430,7 @@ func TestDialClosesTheConnectionOfAnAbandonedAttempt(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := d.dial(stop, broker.URL(), imqtt.Options{ClientID: "abandoned"})
+		_, err := d.dial(stop, broker.URL(), imqtt.Options{ClientID: "abandoned"}, nil)
 		done <- err
 	}()
 	c := <-conns
@@ -451,7 +451,7 @@ func TestDialOfATLSCallbackThatPanics(t *testing.T) {
 	dialBroker = func(context.Context, string, imqtt.Options) (*imqtt.Conn, error) { panic("tls") }
 	defer func() { dialBroker = saved }()
 	var d dialer
-	_, err := d.dial(nil, boundBroker, imqtt.Options{})
+	_, err := d.dial(nil, boundBroker, imqtt.Options{}, nil)
 	var fail *guard.Failure
 	if !errors.As(err, &fail) || fail.Value() != "tls" {
 		t.Errorf("dial = %v, want the panic of the callback", err)

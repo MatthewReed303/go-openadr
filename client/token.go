@@ -148,6 +148,27 @@ func (c *VEN) TokenStats() TokenStats { return c.core.tokenStats() }
 // Credentials; zero without Credentials.
 func (c *BL) TokenStats() TokenStats { return c.core.tokenStats() }
 
+// Token returns the bearer token the client sends with its requests: the
+// one it holds, or a new one from its Credentials when it holds none or the
+// one it holds is about to expire, as a request would get it. A
+// notification binding that authenticates with the client's own token takes
+// it from here: an MQTT broker whose authentication is
+// openadr.MQTTBearerToken, with the client as the Tokens of mqtt.Broker. It
+// fails with an error that matches openadr.ErrConfiguration when the client
+// has neither Credentials nor Tokens.
+func (c *VEN) Token(ctx context.Context) (string, error) { return c.core.token(ctx) }
+
+// Token returns the bearer token the client sends with its requests, as
+// Token of VEN does.
+func (c *BL) Token(ctx context.Context) (string, error) { return c.core.token(ctx) }
+
+func (c *core) token(ctx context.Context) (string, error) {
+	if c.tokens == nil {
+		return "", fmt.Errorf("%w: the client has neither Credentials nor Tokens", openadr.ErrConfiguration)
+	}
+	return c.tokens.Token(ctx)
+}
+
 // tokenFetch is one request for a token, shared by the callers that wait
 // for it. token and err are set before done is closed.
 type tokenFetch struct {

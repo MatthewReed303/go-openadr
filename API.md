@@ -260,6 +260,12 @@ type AttemptMetrics interface { OnAttempt(op string, attempt int, duration time.
 returns the same token. With neither, requests carry no `Authorization`
 header.
 
+`Token(ctx)` of the `VEN` and the `BL` returns the token the client sends: the
+one it holds, or a new one obtained as a request would obtain it. It is what
+an MQTT broker that wants `OAUTH2_BEARER_TOKEN` takes as the password: the
+client itself is the `Tokens` of `mqtt.Broker`. Without `Credentials` or
+`Tokens` it fails with an error that matches `openadr.ErrConfiguration`.
+
 ## Package `server`
 
 `import "github.com/otfabric/go-openadr/server"`
@@ -538,7 +544,8 @@ The MQTT binding of notifications, for both sides, on this module's own
 MQTT 3.1.1 client. The broker is not part of the module.
 
 ```go
-type Broker struct { URL, ClientID, Username, Password string; TLS *tls.Config; Backoff time.Duration }
+type Broker struct { URL, ClientID, Username, Password string; Tokens TokenSource; TLS *tls.Config; Backoff time.Duration }
+type TokenSource interface { Token(ctx context.Context) (string, error) }   // *client.VEN and *client.BL are TokenSources
 
 func NewPublisher(PublisherConfig) (*Publisher, error)     // PublisherConfig{Broker, Queue, Logger, Metrics}
 func (*Publisher) Publish(topic string, body []byte)
@@ -561,7 +568,7 @@ func (*Subscriber) Stats() SubscriberStats    // Received, Delivered, Dropped, D
 - **Late acknowledgements.** An acknowledgement from the broker that nothing waits for (the answer to a publish or a subscription that was given up on, which came after all, or one that answers nothing) is dropped and completes no other request. A `Metrics` that also implements `LateAckMetrics`, one method `OnLateAck()`, is told of each; `Metrics` itself is unchanged.
 - **What is missed.** Sessions are clean: what is published while a subscriber is disconnected is not delivered later. `Sessions` grows with every reconnect; a client that must not miss a change reads from the VTN when it does. A message may also arrive twice.
 - **Topics** come from the VTN: `MQTTTopics` on the clients, with one of the twelve sets (`client.EventsForVEN(venID)`, `client.AllEvents()`, ...). `Topics.All` is a filter for the other three; `Create` is empty for a single object.
-- **Authentication.** `GET /notifiers` says which method the broker wants. For `OAUTH2_BEARER_TOKEN`, put the announced user name in `Username` and the client's access token in `Password`; for `CERTIFICATE`, the certificate in `TLS`. The subscriber does not do this by itself.
+- **Authentication.** `GET /notifiers` says which method the broker wants. For `OAUTH2_BEARER_TOKEN`, put the announced user name in `Username` (`{clientID}` stands for the client's own ID) and the client in `Tokens`: each connection attempt, the first and each after a lost connection, asks it for a token first, so that an expired token is not presented again; `Password` is then not used. The call runs within the attempt's bound, as the callbacks of `Broker.TLS` do: its context ends when the attempt is given up or the Publisher or Subscriber stops, and an error it returns fails the attempt, which is made again after `Backoff`. For `CERTIFICATE`, the certificate in `TLS`. The subscriber does not read `GET /notifiers` by itself.
 
 ## Package `notification/websocket`
 

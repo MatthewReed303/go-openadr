@@ -20,6 +20,7 @@ type Broker struct {
 	listener net.Listener
 	// users, when not nil, are the user names and passwords accepted.
 	users map[string]string
+	check func(user, password string) bool
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
@@ -52,6 +53,17 @@ func Start(users map[string]string) (*Broker, error) {
 	b := &Broker{listener: l, users: users, sessions: map[*session]struct{}{}}
 	b.wg.Add(1)
 	go b.accept()
+	return b, nil
+}
+
+// StartChecking runs a broker that accepts the clients check accepts, by
+// the user name and password of their CONNECT.
+func StartChecking(check func(user, password string) bool) (*Broker, error) {
+	b, err := Start(nil)
+	if err != nil {
+		return nil, err
+	}
+	b.check = check
 	return b, nil
 }
 
@@ -210,6 +222,9 @@ func (b *Broker) connect(body []byte) byte {
 		if password, _, err = mqtt.String(rest); err != nil {
 			return 4
 		}
+	}
+	if b.check != nil && !b.check(user, password) {
+		return 4
 	}
 	if b.users != nil {
 		if want, ok := b.users[user]; !ok || subtle.ConstantTimeCompare([]byte(want), []byte(password)) != 1 {

@@ -1,5 +1,22 @@
 # go-openadr Releases
 
+## Unreleased
+
+A VEN or a Business Logic client logs in to a VTN's MQTT broker with its OAuth2 token, as OpenADR 3.1.0 has it for the authentication method `OAUTH2_BEARER_TOKEN`: the clients give the token they send the VTN, and the MQTT publisher and subscriber ask for it before every connection attempt.
+
+Who notices: a program that subscribes to a VTN's MQTT notifications with a bearer token, which had no way to get the client's token, and gave a static password that stopped working when the token expired.
+
+### Added
+
+- `client`: `(*VEN).Token` and `(*BL).Token`, the bearer token the client sends (an error matching `openadr.ErrConfiguration` without `Credentials` or `Tokens`).
+- `notification/mqtt`: `Broker.Tokens` and `TokenSource`: the password of each connection is a token from it, asked for before every attempt, within the attempt's bound; `*client.VEN` and `*client.BL` are TokenSources. `Broker` stays comparable.
+
+### Tests
+
+- `client`: `TestToken` (the token a request sends, renewed after a 401, the token endpoint's refusal, a static source, none).
+- `notification/mqtt`: `TestBrokerTokens` (a source that fails and one that panics do not reach the broker; a dropped connection asks again), `TestBrokerTokensBlocked` (a source that does not return is given up with the attempt).
+- `e2e`: `TestMQTTBearerToken`, a VTN announcing `OAUTH2_BEARER_TOKEN` with a broker that logs clients in by their token: the VEN logs in with its own and receives its notifications; its token under another client's ID is refused.
+
 ## v0.14.0
 
 **Date:** 2026-12-05

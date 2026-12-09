@@ -24,6 +24,16 @@ type Broker struct {
 	ClientID string
 	Username string
 	Password string
+	// Tokens, when set, gives the password of each connection in place of
+	// Password: a token, asked for before every attempt to connect, the
+	// first and each after a lost connection, so that it is fresh each time.
+	// It is what a client that logs in with its OAuth2 token
+	// (openadr.MQTTBearerToken) sets: its *client.VEN or *client.BL. It
+	// runs on the goroutine of the attempt and within its bound, as the
+	// callbacks of TLS do (its context ends when the attempt is given up or
+	// the Publisher or Subscriber stops); an error it returns fails the
+	// attempt, and the next is made after the usual wait.
+	Tokens TokenSource
 	// TLS configures a connection to an mqtts URL; the defaults of
 	// crypto/tls when nil. Its callbacks (VerifyPeerCertificate,
 	// GetClientCertificate and the like) run during the handshake, on a
@@ -368,3 +378,13 @@ type SubscriberStats struct {
 ```
 
 SubscriberStats are counts of what a Subscriber did and did not do, kept by the Subscriber whether or not it has Metrics.
+
+### type TokenSource
+
+```go
+type TokenSource interface {
+	Token(ctx context.Context) (string, error)
+}
+```
+
+TokenSource gives a token: the Tokens of a Broker. A \*client.VEN and a \*client.BL are TokenSources, giving the bearer token they send the VTN.

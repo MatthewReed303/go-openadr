@@ -315,6 +315,14 @@ func (c *BL) Subscriptions(ctx context.Context, q SubscriptionQuery) ([]openadr.
 
 Subscriptions searches the subscriptions of all clients.
 
+#### func (BL) Token
+
+```go
+func (c *BL) Token(ctx context.Context) (string, error)
+```
+
+Token returns the bearer token the client sends with its requests, as Token of VEN does.
+
 #### func (BL) TokenStats
 
 ```go
@@ -1119,6 +1127,14 @@ func (c *VEN) Subscriptions(ctx context.Context, q SubscriptionQuery) ([]openadr
 ```
 
 Subscriptions searches the subscriptions this client made.
+
+#### func (VEN) Token
+
+```go
+func (c *VEN) Token(ctx context.Context) (string, error)
+```
+
+Token returns the bearer token the client sends with its requests: the one it holds, or a new one from its Credentials when it holds none or the one it holds is about to expire, as a request would get it. A notification binding that authenticates with the client's own token takes it from here: an MQTT broker whose authentication is openadr.MQTTBearerToken, with the client as the Tokens of mqtt.Broker. It fails with an error that matches openadr.ErrConfiguration when the client has neither Credentials nor Tokens.
 
 #### func (VEN) TokenStats
 

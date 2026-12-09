@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	openadr "github.com/otfabric/go-openadr"
 	"github.com/otfabric/go-openadr/auth"
 	"github.com/otfabric/go-openadr/client"
 	"github.com/otfabric/go-openadr/internal/mqtttest"
@@ -37,6 +38,10 @@ type options struct {
 	jwt bool
 	// mqtt adds a broker and makes the VTN publish to it.
 	mqtt bool
+	// mqttBearer, with mqtt, makes the broker log clients in by their OAuth2
+	// token, as the VTN announces (openadr.MQTTBearerToken, the client's ID
+	// as the user name).
+	mqttBearer bool
 	// anonymous makes the VTN answer requests without a token.
 	anonymous bool
 	// groups makes the VTN serve resource groups.
@@ -163,7 +168,20 @@ func start(t testing.TB, o options) *stack {
 
 	if o.mqtt {
 		var err error
-		if s.Broker, err = mqtttest.Start(map[string]string{"vtn": "vtn-broker-password", "client": "client-broker-password"}); err != nil {
+		if o.mqttBearer {
+			// The VTN itself logs in with its own password; a client with a
+			// token the VTN accepts, issued to the client of the user name.
+			s.Broker, err = mqtttest.StartChecking(func(user, password string) bool {
+				if user == "vtn" {
+					return password == "vtn-broker-password"
+				}
+				id, err := cfg.Validator.Validate(context.Background(), password)
+				return err == nil && id.ClientID == user
+			})
+		} else {
+			s.Broker, err = mqtttest.Start(map[string]string{"vtn": "vtn-broker-password", "client": "client-broker-password"})
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(s.Broker.Close)
@@ -175,6 +193,9 @@ func start(t testing.TB, o options) *stack {
 		}
 		shutdown(publisher.Close)
 		cfg.MQTT = &server.MQTTConfig{Publisher: publisher, URIs: []string{s.Broker.URL()}, TopicPrefix: "oadr/"}
+		if o.mqttBearer {
+			cfg.MQTT.Authentication = openadr.MQTTAuthentication{Method: openadr.MQTTBearerToken, Username: "{clientID}"}
+		}
 	}
 
 	vtn, err := server.New(cfg)

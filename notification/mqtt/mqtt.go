@@ -30,6 +30,12 @@ import (
 	v310 "github.com/otfabric/go-openadr/internal/wire/v310"
 )
 
+// TokenSource gives a token: the Tokens of a Broker. A *client.VEN and a
+// *client.BL are TokenSources, giving the bearer token they send the VTN.
+type TokenSource interface {
+	Token(ctx context.Context) (string, error)
+}
+
 // Broker says how to reach and log in to a broker.
 type Broker struct {
 	// URL is the address of the broker: mqtt://host:1883 or mqtts://host:8883.
@@ -40,6 +46,16 @@ type Broker struct {
 	ClientID string
 	Username string
 	Password string
+	// Tokens, when set, gives the password of each connection in place of
+	// Password: a token, asked for before every attempt to connect, the
+	// first and each after a lost connection, so that it is fresh each time.
+	// It is what a client that logs in with its OAuth2 token
+	// (openadr.MQTTBearerToken) sets: its *client.VEN or *client.BL. It
+	// runs on the goroutine of the attempt and within its bound, as the
+	// callbacks of TLS do (its context ends when the attempt is given up or
+	// the Publisher or Subscriber stops); an error it returns fails the
+	// attempt, and the next is made after the usual wait.
+	Tokens TokenSource
 	// TLS configures a connection to an mqtts URL; the defaults of
 	// crypto/tls when nil. Its callbacks (VerifyPeerCertificate,
 	// GetClientCertificate and the like) run during the handshake, on a
@@ -116,7 +132,7 @@ func (b Broker) connect(stop <-chan struct{}, o imqtt.Options, report func(error
 	wait := b.firstWait()
 	last := ""
 	for {
-		conn, err := d.dial(stop, b.URL, o)
+		conn, err := d.dial(stop, b.URL, o, b.Tokens)
 		if err == nil {
 			return conn
 		}
@@ -180,8 +196,9 @@ type dialResult struct {
 var atDialBound = func(chan dialResult) {}
 
 // dial makes one connection attempt, and waits for it until it ends,
-// dialTimeout passes or stop is closed.
-func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt.Conn, error) {
+// dialTimeout passes or stop is closed. With tokens, the attempt asks it
+// for the password of the connection first.
+func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options, tokens TokenSource) (*imqtt.Conn, error) {
 	select {
 	case <-stop:
 		return nil, errStopped
@@ -207,6 +224,21 @@ func (d *dialer) dial(stop <-chan struct{}, url string, o imqtt.Options) (*imqtt
 			}
 			done <- r
 		}()
+		if tokens != nil {
+			var (
+				pw  string
+				err error
+			)
+			if fail := guard.Try("Broker.Tokens", func() { pw, err = tokens.Token(ctx) }); fail != nil {
+				r.err = fail
+				return
+			}
+			if err != nil {
+				r.err = fmt.Errorf("mqtt: the token for the broker: %w", err)
+				return
+			}
+			o.Password = pw
+		}
 		if fail := guard.Try("Broker.TLS", func() { r.conn, r.err = dialBroker(ctx, url, o) }); fail != nil {
 			r.conn, r.err = nil, fail
 		}
